@@ -306,7 +306,7 @@ python scripts_tag_tracking/sort_station.py s3://my-bucket/UMI_Collection/statio
 
 The first proposes every day and ends with a summary per day (tasks, left out, unreadable); check
 the `tasks.yaml` files, then `--build` writes the sessions to `<station>/industrial_data/<date>/<task>/`
-(`-o` for another folder). `--days 2026-11-20,2026-11-21` for some days, `--redo` to propose again.
+(`-o` for another folder). `--days 2026-11-20,2026-11-21` for some days, `--since 2026-11-25` from a day on, `--redo` to propose again.
 
 ### 1. Corner noise (once per camera model)
 

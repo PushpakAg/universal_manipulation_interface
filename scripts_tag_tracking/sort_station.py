@@ -19,6 +19,7 @@ python scripts_tag_tracking/sort_station.py s3://my-bucket/UMI_Collection/statio
 python scripts_tag_tracking/sort_station.py s3://my-bucket/UMI_Collection/station3 -w ~/umi_data/sort --build
 python scripts_tag_tracking/sort_station.py s3://my-bucket/UMI_Collection/station1 s3://my-bucket/UMI_Collection/station3 \\
     -w ~/umi_data/sort --days 2026-11-20,2026-11-21
+python scripts_tag_tracking/sort_station.py s3://my-bucket/UMI_Collection/station1 -w ~/umi_data/sort --since 2026-11-25
 """
 # %%
 import sys
@@ -114,6 +115,7 @@ def build_day(station: str, day: str, out_dir: pathlib.Path, output: str) -> str
 @click.argument('stations', nargs=-1, required=True)  # station folders (local or s3://) with the day folders
 @click.option('-w', '--workdir', required=True, help='Local folder for <station>/<date>/ inventory.json, tasks.yaml, logs')
 @click.option('--days', default=None, help='Comma separated days (YYYY-MM-DD), default all')
+@click.option('--since', default=None, help='Only days from this one on (YYYY-MM-DD, included)')
 @click.option('--build', is_flag=True, default=False, help='Build the sessions from the tasks.yaml files')
 @click.option('-o', '--output', default=None,
     help='--build: sessions folder, <output>/<date>/<task>/ (default <station>/industrial_data; one station only)')
@@ -121,10 +123,11 @@ def build_day(station: str, day: str, out_dir: pathlib.Path, output: str) -> str
 @click.option('--take_sec', type=float, default=60.0, help='Recordings at least this long are takes (sort_recordings.py)')
 @click.option('--min_sec', type=float, default=5.0, help='Videos shorter than this are flagged (sort_recordings.py)')
 @click.option('-j', '--jobs', type=int, default=8, help='Videos read in parallel per day (sort_recordings.py)')
-def main(stations, workdir, days, build, output, redo, take_sec, min_sec, jobs):
+def main(stations, workdir, days, since, build, output, redo, take_sec, min_sec, jobs):
     assert not (output and len(stations) > 1), "-o with one station only (default: <station>/industrial_data)"
     workdir = pathlib.Path(os.path.expanduser(workdir)).absolute()
     wanted: Optional[set] = set(days.split(',')) if days else None
+    assert since is None or DAY.fullmatch(since), f"--since {since}: not YYYY-MM-DD"
     options = ['--take_sec', str(take_sec), '--min_sec', str(min_sec), '-j', str(jobs)]
 
     plan = list()
@@ -135,6 +138,8 @@ def main(stations, workdir, days, build, output, redo, take_sec, min_sec, jobs):
             if missing:
                 print(f"{station}: no day folder {', '.join(missing)}")
             found = [d for d in found if d in wanted]
+        if since:
+            found = [d for d in found if d >= since]
         print(f"{station}: {len(found)} days" + (f" ({found[0]} .. {found[-1]})" if found else ''))
         plan += [(station, d) for d in found]
 
