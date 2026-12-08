@@ -9,8 +9,9 @@ import os
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'scripts_tag_tracking'))
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import sort_recordings
 from sort_recordings import group_recordings, span, top_level_atoms, parse_mvhd, pairs_rows, pairs_csv, propose_tasks, tasks_yaml, \
-    session_files, placed_names, is_complete
+    session_files, placed_names, is_complete, sample_videos
 
 
 def v(folder, start, duration):
@@ -150,7 +151,67 @@ def test_clip_role():
     assert clip_role({14: {'share': 0.5}}, {'left': still, 'right': still}, {14, 15, 16})[0] == 'unknown'
 
 
+class Ran:
+    def __init__(self, returncode, stdout='', stderr=''):
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
+def test_aws_retry():
+    import subprocess
+    calls = list()
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[2] == 'presign':
+            return Ran(0, 'https://url\n') if len(calls) == 3 else \
+                Ran(255, stderr='An error occurred (429) when calling the CreateOAuth2Token operation: Rate exceeded.')
+        return Ran(254, stderr='An error occurred (404) when calling the HeadObject operation: Not Found')
+    real_run, real_sleep = subprocess.run, sort_recordings.time.sleep
+    subprocess.run, sort_recordings.time.sleep = run, lambda s: None
+    try:
+        assert sort_recordings.aws(['s3', 'presign', 's3://b/k']) == 'https://url\n' and len(calls) == 3
+        calls.clear()
+        assert sort_recordings.s3_size('s3://b/missing') is None and len(calls) == 1   # 404: not retried
+        calls.clear()
+        try:
+            sort_recordings.aws(['s3', 'cp', 's3://b/a', 's3://b/c'])
+            assert False, "no error after the attempts"
+        except RuntimeError as e:
+            assert 'failed' in str(e) and len(calls) == sort_recordings.AWS_ATTEMPTS
+    finally:
+        subprocess.run, sort_recordings.time.sleep = real_run, real_sleep
+
+
+def stand_in_worker(conn, url, predefined, every_sec):
+    """
+    sample_worker stand-in: 'ok' reads, 'fail' raises, 'hang' never returns, 'die' exits without a
+    result, 'flaky:<file>' hangs on the first attempt (marks <file>) and reads on the next.
+    """
+    import time
+    if url == 'hang' or (url.startswith('flaky:') and not os.path.exists(url[6:])):
+        if url.startswith('flaky:'):
+            open(url[6:], 'w').close()
+        time.sleep(3600)
+    if url == 'die':
+        os._exit(3)
+    conn.send((False, 'OSError: cannot read') if url == 'fail' else (True, {'url': url}))
+    conn.close()
+
+
+def test_sample_videos_timeout():
+    import tempfile, time
+    flaky = 'flaky:' + os.path.join(tempfile.mkdtemp(), 'first_attempt')
+    files = ['ok', 'hang', 'fail', 'die', flaky]
+    t0 = time.time()
+    results = sample_videos(files, lambda f: f, 'DICT_4X4_50', 0.5, jobs=3, timeout_sec=2.0, attempts=2,
+        worker=stand_in_worker)
+    assert results[0] == {'url': 'ok'} and results[4] == {'url': flaky}
+    assert results[1] is None and results[2] is None and results[3] is None
+    assert time.time() - t0 < 30
+
+
 if __name__ == '__main__':
+    test_aws_retry()
+    test_sample_videos_timeout()
     test_groups()
     test_split_and_same_names()
     test_propose()

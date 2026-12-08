@@ -123,12 +123,14 @@ def build_day(station: str, day: str, out_dir: pathlib.Path, output: str) -> str
 @click.option('--take_sec', type=float, default=60.0, help='Recordings at least this long are takes (sort_recordings.py)')
 @click.option('--min_sec', type=float, default=5.0, help='Videos shorter than this are flagged (sort_recordings.py)')
 @click.option('-j', '--jobs', type=int, default=8, help='Videos read in parallel per day (sort_recordings.py)')
-def main(stations, workdir, days, since, build, output, redo, take_sec, min_sec, jobs):
+@click.option('--clip_timeout', type=float, default=300.0,
+    help='A short clip not read in this many seconds is tried again (sort_recordings.py)')
+def main(stations, workdir, days, since, build, output, redo, take_sec, min_sec, jobs, clip_timeout):
     assert not (output and len(stations) > 1), "-o with one station only (default: <station>/industrial_data)"
     workdir = pathlib.Path(os.path.expanduser(workdir)).absolute()
     wanted: Optional[set] = set(days.split(',')) if days else None
     assert since is None or DAY.fullmatch(since), f"--since {since}: not YYYY-MM-DD"
-    options = ['--take_sec', str(take_sec), '--min_sec', str(min_sec), '-j', str(jobs)]
+    options = ['--take_sec', str(take_sec), '--min_sec', str(min_sec), '-j', str(jobs), '--clip_timeout', str(clip_timeout)]
 
     plan = list()
     for station in stations:

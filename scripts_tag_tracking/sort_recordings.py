@@ -38,9 +38,11 @@ Sort a recording day's GoPro videos into tag tracking sessions.
    in the file: recordings missing a camera or with a video < --min_sec, takes before a
    calibration and mapping. Every short clip's role and evidence is listed in the file.
    Tasks are named task01, task02, ... in time order. On S3 the short clips are read
-   through presigned URLs (nothing downloaded).
+   through presigned URLs (nothing downloaded). Each clip is read in a new process; one that
+   fails, crashes or hangs (--clip_timeout) is tried again, then listed as unreadable.
 
-S3: root and output can be s3://bucket/prefix (aws CLI, its credentials). The
+S3: root and output can be s3://bucket/prefix (aws CLI, its credentials; a failed aws command,
+e.g. '429 Rate exceeded' renewing the SSO token, is retried with a growing wait). The
 inventory reads only each video's MP4 header (camera serial from the first
 64 KB, start time and length from the movie header 'mvhd': creation time UTC,
 whole seconds, shown in local time); sessions are server-side copies.
@@ -62,7 +64,10 @@ import collections
 import concurrent.futures
 import datetime
 import json
+import multiprocessing
+import multiprocessing.connection
 import pathlib
+import random
 import re
 import shutil
 import subprocess
@@ -134,17 +139,35 @@ def split_s3(url: str) -> Tuple[str, str]:
     return bucket, prefix.rstrip('/')
 
 
+AWS_ATTEMPTS = 6
+
+
+def aws(args: List[str], not_found_ok: bool = False) -> Optional[str]:
+    """
+    Run an aws CLI command, its stdout; retried with a growing wait when it fails (e.g. '429 Rate
+    exceeded' when many commands renew the SSO token at once), an error after AWS_ATTEMPTS.
+    not_found_ok: None if the object does not exist (404), not retried.
+    """
+    for attempt in range(AWS_ATTEMPTS):
+        r = subprocess.run(['aws'] + args, capture_output=True, text=True)
+        if r.returncode == 0:
+            return r.stdout
+        if not_found_ok and ('(404)' in r.stderr or 'Not Found' in r.stderr):
+            return None
+        if attempt + 1 < AWS_ATTEMPTS:
+            time.sleep(min(60.0, 2.0 * 2 ** attempt) * (1 + random.random()))
+    raise RuntimeError(f"aws {' '.join(args[:2])} failed {AWS_ATTEMPTS} times: {r.stderr.strip()[-300:]}")
+
+
 def s3_list(url: str) -> List[Tuple[str, int]]:
     bucket, prefix = split_s3(url)
-    out = subprocess.run(['aws', 's3api', 'list-objects-v2', '--bucket', bucket, '--prefix', prefix + '/',
-        '--output', 'json'], check=True, capture_output=True, text=True).stdout
+    out = aws(['s3api', 'list-objects-v2', '--bucket', bucket, '--prefix', prefix + '/', '--output', 'json'])
     return [(o['Key'], o['Size']) for o in (json.loads(out) if out.strip() else {}).get('Contents', [])]
 
 
 def s3_range(bucket: str, key: str, start: int, end: int) -> bytes:
     with tempfile.NamedTemporaryFile() as f:
-        subprocess.run(['aws', 's3api', 'get-object', '--bucket', bucket, '--key', key,
-            '--range', f'bytes={start}-{end}', f.name], check=True, capture_output=True)
+        aws(['s3api', 'get-object', '--bucket', bucket, '--key', key, '--range', f'bytes={start}-{end}', f.name])
         return pathlib.Path(f.name).read_bytes()
 
 
@@ -168,9 +191,9 @@ def s3_video_info(bucket: str, prefix: str, key: str, size: int) -> dict:
 
 def s3_size(url: str) -> Optional[int]:
     bucket, key = split_s3(url)
-    r = subprocess.run(['aws', 's3api', 'head-object', '--bucket', bucket, '--key', key, '--query', 'ContentLength',
-        '--output', 'text'], capture_output=True, text=True)
-    return int(r.stdout.strip()) if r.returncode == 0 else None
+    out = aws(['s3api', 'head-object', '--bucket', bucket, '--key', key, '--query', 'ContentLength',
+        '--output', 'text'], not_found_ok=True)
+    return None if out is None else int(out.strip())
 
 
 def s3_place(src: str, dst_dir: str, name: str):
@@ -183,7 +206,7 @@ def s3_place(src: str, dst_dir: str, name: str):
     if existing is not None:
         assert existing == s3_size(src), f"{dst} exists with another size than {src}: not overwritten"
         return dst
-    subprocess.run(['aws', 's3', 'cp', src, dst, '--only-show-errors'], check=True)
+    aws(['s3', 'cp', src, dst, '--only-show-errors'])
     return dst
 
 
@@ -339,24 +362,80 @@ def propose_tasks(groups: List[List[dict]], folders: List[str], min_sec: float, 
     return tasks, comments, sorted(left_out)
 
 
-def sample_or_none(url: str, predefined: str, every_sec: float, attempts: int = 3) -> Optional[dict]:
+def sample_worker(conn, url: str, predefined: str, every_sec: float):
     """
-    sample_detections, retried; None if the video cannot be read (the error without the URL,
-    a presigned URL carries a temporary credential).
+    In its own process: sample_detections of one video sent back as (True, result), or
+    (False, the error without the URL: a presigned URL carries a temporary credential).
     """
-    from umi.tag_tracking.tag_detection import sample_detections
-    error = None
-    for _ in range(attempts):
-        try:
-            return sample_detections(url, predefined, every_sec)
-        except Exception as e:
-            error = f"{type(e).__name__}: {str(e).split(': ')[0]}"
-    print(f"{url.split('?')[0]}: unreadable after {attempts} attempts ({error})", flush=True)
-    return None
+    try:
+        from umi.tag_tracking.tag_detection import sample_detections
+        conn.send((True, sample_detections(url, predefined, every_sec)))
+    except Exception as e:
+        conn.send((False, f"{type(e).__name__}: {str(e).split(': ')[0]}"))
+    finally:
+        conn.close()
+
+
+def sample_videos(files: List[str], source, predefined: str, every_sec: float, jobs: int,
+        timeout_sec: float, attempts: int = 3, worker=sample_worker) -> List[Optional[dict]]:
+    """
+    sample_detections of each file (source(file) -> path or URL), jobs at a time, each in a new
+    process (spawned, not forked: a fork of this multi-threaded process can inherit a held lock
+    and hang): a read that fails or takes longer than timeout_sec (killed: a decoder can hang
+    without an error) is tried again, up to attempts; None if it never succeeds.
+    worker(conn, url, predefined, every_sec): sample_worker, or a stand-in in the tests.
+    """
+    context = multiprocessing.get_context('spawn')
+    pending = collections.deque((i, 1) for i in range(len(files)))
+    running = dict()   # index -> (process, connection, start time, attempt)
+    results: List[Optional[dict]] = [None] * len(files)
+    t0, n_done = time.time(), 0
+
+    def finish(i: int, attempt: int, ok: bool, payload):
+        nonlocal n_done
+        if ok:
+            results[i] = payload
+        elif attempt < attempts:
+            print(f"  {files[i]}: {payload}, trying again", flush=True)
+            pending.append((i, attempt + 1))
+            return
+        else:
+            print(f"  {files[i]}: unreadable after {attempts} attempts ({payload})", flush=True)
+        n_done += 1
+        print(f"  {n_done}/{len(files)} {files[i]} ({time.time() - t0:.0f} s)", flush=True)
+
+    while pending or running:
+        while pending and len(running) < jobs:
+            i, attempt = pending.popleft()
+            receive, send = context.Pipe(duplex=False)
+            process = context.Process(target=worker, args=(send, source(files[i]), predefined, every_sec),
+                daemon=True)
+            process.start()
+            send.close()
+            running[i] = (process, receive, time.time(), attempt)
+        ready = multiprocessing.connection.wait([r[1] for r in running.values()], timeout=1.0)
+        for i, (process, receive, started, attempt) in list(running.items()):
+            if receive in ready:
+                try:
+                    ok, payload = receive.recv()
+                except EOFError:
+                    process.join()
+                    ok, payload = False, f"reader process died (exit code {process.exitcode})"
+            elif time.time() - started > timeout_sec:
+                process.kill()
+                ok, payload = False, f"no result after {timeout_sec:.0f} s"
+            else:
+                continue
+            process.join()
+            receive.close()
+            del running[i]
+            finish(i, attempt, ok, payload)
+    return results
 
 
 def clip_roles(groups: List[List[dict]], folders: List[str], min_sec: float, take_sec: float, source,
-        aruco_config: str, finger_size: float, cube_size: float, every_sec: float, jobs: int) -> Dict[int, tuple]:
+        aruco_config: str, finger_size: float, cube_size: float, every_sec: float, jobs: int,
+        timeout_sec: float = 300.0) -> Dict[int, tuple]:
     """
     Per short complete recording what it shows (umi.tag_tracking.station_config.clip_role),
     from its videos' tags sampled every every_sec. source(file) -> path or URL of a video.
@@ -371,15 +450,8 @@ def clip_roles(groups: List[List[dict]], folders: List[str], min_sec: float, tak
     print(f"\nreading {len(videos)} videos of {len(short)} short recordings "
         f"({sum(v['duration'] for v in videos):.0f} s, {sum(v.get('size_mb', 0) for v in videos):.0f} MB), "
         f"a frame every {every_sec:g} s", flush=True)
-    t0 = time.time()
-    with concurrent.futures.ProcessPoolExecutor(max_workers=jobs) as pool:
-        futures = {pool.submit(sample_or_none, source(v['file']), aruco['aruco_dict']['predefined'], every_sec): i
-            for i, v in enumerate(videos)}
-        results = [None] * len(videos)
-        for n, f in enumerate(concurrent.futures.as_completed(futures), 1):
-            i = futures[f]
-            results[i] = f.result()
-            print(f"  {n}/{len(videos)} {videos[i]['file']} ({time.time() - t0:.0f} s)", flush=True)
+    results = sample_videos([v['file'] for v in videos], source, aruco['aruco_dict']['predefined'], every_sec,
+        jobs, timeout_sec)
     by_file = {v['file']: r for v, r in zip(videos, results)}
     roles = dict()
     for k in short:
@@ -478,7 +550,10 @@ def place(src: pathlib.Path, dst_dir: pathlib.Path, name: str):
 @click.option('--cube_size', type=float, default=0.06, help='--propose: cube tag side [m]')
 @click.option('--every_sec', type=float, default=0.5, help='--propose: short clips sampled every this many seconds')
 @click.option('-j', '--jobs', type=int, default=8, help='--propose: videos read in parallel')
-def main(root, min_sec, save, propose, take_sec, tasks, output, aruco_config, finger_size, cube_size, every_sec, jobs):
+@click.option('--clip_timeout', type=float, default=300.0,
+    help='--propose: a short clip not read in this many seconds is killed and tried again')
+def main(root, min_sec, save, propose, take_sec, tasks, output, aruco_config, finger_size, cube_size, every_sec, jobs,
+        clip_timeout):
     s3 = root.startswith('s3://')
     if s3:
         root = root.rstrip('/')
@@ -518,12 +593,11 @@ def main(root, min_sec, save, propose, take_sec, tasks, output, aruco_config, fi
         print(f"\nSaved {save}")
     if propose:
         if s3:
-            source = lambda f: subprocess.run(['aws', 's3', 'presign', f"{root}/{f}", '--expires-in', '21600'],
-                check=True, capture_output=True, text=True).stdout.strip()
+            source = lambda f: aws(['s3', 'presign', f"{root}/{f}", '--expires-in', '21600']).strip()
         else:
             source = lambda f: str(root.joinpath(f))
         roles = clip_roles(groups, folders, min_sec, take_sec, source, os.path.expanduser(aruco_config),
-            finger_size, cube_size, every_sec, jobs)
+            finger_size, cube_size, every_sec, jobs, clip_timeout)
         proposed, comments, left_out = propose_tasks(groups, folders, min_sec, take_sec, roles)
         text = tasks_yaml(proposed, comments, left_out, groups, str(root), roles)
         pathlib.Path(os.path.expanduser(propose)).parent.mkdir(parents=True, exist_ok=True)
@@ -551,7 +625,7 @@ def main(root, min_sec, save, propose, take_sec, tasks, output, aruco_config, fi
                 with tempfile.NamedTemporaryFile('w', suffix='.csv') as f:
                     f.write(sheet)
                     f.flush()
-                    subprocess.run(['aws', 's3', 'cp', f.name, f"s3://{b}/{key}", '--only-show-errors'], check=True)
+                    aws(['s3', 'cp', f.name, f"s3://{b}/{key}", '--only-show-errors'])
                 print(f"{name}: {len(placed)} videos and pairs.csv in {raw}")
             return
         output = pathlib.Path(os.path.expanduser(output)).absolute()
