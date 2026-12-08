@@ -184,7 +184,8 @@ def test_aws_retry():
 def stand_in_worker(conn, url, predefined, every_sec):
     """
     sample_worker stand-in: 'ok' reads, 'fail' raises, 'hang' never returns, 'die' exits without a
-    result, 'flaky:<file>' hangs on the first attempt (marks <file>) and reads on the next.
+    result, 'flaky:<file>' hangs on the first attempt (marks <file>) and reads on the next,
+    'stays' reads but never exits.
     """
     import time
     if url == 'hang' or (url.startswith('flaky:') and not os.path.exists(url[6:])):
@@ -195,16 +196,18 @@ def stand_in_worker(conn, url, predefined, every_sec):
         os._exit(3)
     conn.send((False, 'OSError: cannot read') if url == 'fail' else (True, {'url': url}))
     conn.close()
+    if url == 'stays':
+        time.sleep(3600)
 
 
 def test_sample_videos_timeout():
     import tempfile, time
     flaky = 'flaky:' + os.path.join(tempfile.mkdtemp(), 'first_attempt')
-    files = ['ok', 'hang', 'fail', 'die', flaky]
+    files = ['ok', 'hang', 'fail', 'die', flaky, 'stays']
     t0 = time.time()
     results = sample_videos(files, lambda f: f, 'DICT_4X4_50', 0.5, jobs=3, timeout_sec=2.0, attempts=2,
         worker=stand_in_worker)
-    assert results[0] == {'url': 'ok'} and results[4] == {'url': flaky}
+    assert results[0] == {'url': 'ok'} and results[4] == {'url': flaky} and results[5] == {'url': 'stays'}
     assert results[1] is None and results[2] is None and results[3] is None
     assert time.time() - t0 < 30
 

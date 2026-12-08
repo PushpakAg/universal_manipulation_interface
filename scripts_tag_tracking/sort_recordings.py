@@ -366,14 +366,15 @@ def sample_worker(conn, url: str, predefined: str, every_sec: float):
     """
     In its own process: sample_detections of one video sent back as (True, result), or
     (False, the error without the URL: a presigned URL carries a temporary credential).
+    Exits right after sending, without the interpreter's teardown (decoder threads can hang it).
     """
     try:
         from umi.tag_tracking.tag_detection import sample_detections
         conn.send((True, sample_detections(url, predefined, every_sec)))
     except Exception as e:
         conn.send((False, f"{type(e).__name__}: {str(e).split(': ')[0]}"))
-    finally:
-        conn.close()
+    conn.close()
+    os._exit(0)
 
 
 def sample_videos(files: List[str], source, predefined: str, every_sec: float, jobs: int,
@@ -426,7 +427,10 @@ def sample_videos(files: List[str], source, predefined: str, every_sec: float, j
                 ok, payload = False, f"no result after {timeout_sec:.0f} s"
             else:
                 continue
-            process.join()
+            process.join(5.0)
+            if process.is_alive():   # sent its result but does not exit
+                process.kill()
+                process.join()
             receive.close()
             del running[i]
             finish(i, attempt, ok, payload)
