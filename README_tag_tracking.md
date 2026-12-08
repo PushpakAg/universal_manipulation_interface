@@ -295,6 +295,19 @@ the videos of each task to `<sessions>/<task>/raw_videos/` with `pairs.csv`. Che
 for `unreadable` (video not readable after retries) and `left out` before the second command.
 Tasks are named `task01`, `task02`, ...
 
+Every day of a station (or of several) at once, `scripts_tag_tracking/sort_station.py` on the
+station folder (day folders `YYYY-MM-DD`; per day `inventory.json`, `tasks.yaml` and the log in
+`<workdir>/<station>/<date>/`; days with a `tasks.yaml` are kept, so a rerun continues):
+
+```
+python scripts_tag_tracking/sort_station.py s3://my-bucket/UMI_Collection/station3 -w ~/umi_data/sort
+python scripts_tag_tracking/sort_station.py s3://my-bucket/UMI_Collection/station3 -w ~/umi_data/sort --build
+```
+
+The first proposes every day and ends with a summary per day (tasks, left out, unreadable); check
+the `tasks.yaml` files, then `--build` writes the sessions to `<station>/industrial_data/<date>/<task>/`
+(`-o` for another folder). `--days 2026-11-20,2026-11-21` for some days, `--redo` to propose again.
+
 ### 1. Corner noise (once per camera model)
 
 From a video of a static camera looking at static tags:
