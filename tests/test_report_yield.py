@@ -133,8 +133,51 @@ def test_mp4_session():
     assert ry.gap_reasons(gaps[0], items[1]).startswith('dropped: not recorded by all wrist cameras'), gaps
 
 
+# QR slate session (episodes.boundary: slate): 00b prints the episodes with their task interval, no trim_docking log
+SLATE_SEGMENT = """python scripts_tag_tracking/00b_segment_episodes.py -i session -c config.yaml
+demo_C3501326495617_2026.11.21_13.22.53.325200: 2 episodes (25.3-29.2s, total 54s), 1 rejected stretches; slate clock lines: K3F9QZ 00:00.5-09:50.0 residual 2.1 ms
+  episode 1 00:03.9-00:31.2: task 00:04.9-00:30.2 (25.3s; slate K3F9QZ episode 1, task 7)
+  episode 2 00:37.4-01:08.6: task 00:38.4-01:07.6 (29.2s; slate K3F9QZ episode 2, task 7)
+  rejected 01:20.3-01:50.9: discard; slate K3F9QZ episode 3, task 7
+demo_C3501326495617_2026.11.21_13.27.49.020600: 1 episodes (30.0-30.0s, total 30s), 1 rejected stretches; slate clock lines: K3F9QZ 00:01.0-05:00.0 residual 1.8 ms
+  episode 1 00:04.0-00:36.0: task 00:05.0-00:35.0 (30.0s; slate K3F9QZ episode 5, task 7)
+  rejected 01:00.0-01:30.0: discard; slate K3F9QZ episode 6, task 7
+slate: 3 episodes in 2 head videos (total 84s), 2 rejected, 0 not placed
+Saved to session/tag_tracking/episodes.json
+"""
+
+
+def test_parse_logs_slate():
+    a, b = 'demo_C3501326495617_2026.11.21_13.22.53.325200', 'demo_C3501326495617_2026.11.21_13.27.49.020600'
+    # no trim_docking log (skipped), or a stale one of an earlier run: not used
+    for trim in ('', TRIM):
+        p = ry.parse_logs(SLATE_SEGMENT, trim, PLAN)
+        assert p['heads'][a]['episodes'] == {1: (4.9, 30.2), 2: (38.4, 67.6)}, p['heads'][a]
+        assert p['heads'][b]['episodes'] == {1: (5.0, 35.0)} and p['heads'][a]['no_task'] == {}, p['heads'][b]
+        assert p['heads'][a]['rejected'] == [(80.3, 110.9, 'discard')], p['heads'][a]['rejected']
+        assert p['heads'][b]['rejected'] == [(60.0, 90.0, 'discard')]
+    # the dock / bang logs: 00b's episode lines have no task interval, the episodes come from 03t
+    assert ry.parse_logs(SEGMENT, '', PLAN)['heads'][a]['episodes'] == {}
+
+
+def test_log_names():
+    # report_yield reads the logs by the names the pipeline gives them
+    sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    cwd = os.getcwd()
+    import run_tag_tracking_pipeline as pipeline       # (changes the working directory)
+    os.chdir(cwd)
+    for step, name in ry.LOGS.items():
+        assert pipeline.log_name(step) == name, (step, pipeline.log_name(step), name)
+    # the log names of the steps from before decode_slate unchanged
+    assert pipeline.log_name('segment_episodes') == '06_segment_episodes.log' and pipeline.log_name('export_plan') \
+        == '16_export_plan.log' and pipeline.log_name('decode_slate') == '05q_decode_slate.log'
+    assert len({pipeline.log_name(x) for x in pipeline.STEP_NAMES}) == len(pipeline.STEP_NAMES)
+
+
 if __name__ == '__main__':
     test_parse_logs()
+    test_parse_logs_slate()
+    test_log_names()
     test_mp4_session()
     test_long_gaps()
     test_match_within_one_day()

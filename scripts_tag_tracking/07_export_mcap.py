@@ -62,11 +62,12 @@ from mcap.writer import Writer, CompressionType
 from umi.tag_tracking.imu import load_imu
 from umi.tag_tracking.config import load_tag_tracking_config
 from umi.tag_tracking.camera_metadata import camera_record
+from umi.tag_tracking.session import sync_method
 from umi.common.exiftool_util import ExifTool
 from umi.common.hevc_util import hevc_parameter_sets, to_annexb, video_messages, video_messages_exact
 from scipy.spatial.transform import Rotation
 
-SYNC_METHOD = 'audio cross-correlation, wrist motion refinement'
+SYNC_METHOD = 'audio cross-correlation, wrist motion refinement'   # audio sync sessions; see session.sync_method
 
 PROFILE = 'umi'
 LIBRARY = 'umi tag tracking'
@@ -353,8 +354,8 @@ def main(input, output, episodes, config, exact_start, num_workers):
             head = pathlib.Path(cameras[-1]['video_path']).parent.name
             # per wrist camera: the motion sync fit's uncertainty, where it was fitted
             fits = sync['videos'].get(head, dict())
-            sync_records[k] = {'method': SYNC_METHOD if any(c.get('clock_correction_ms') for c in cameras[:n_grippers])
-                else 'audio cross-correlation'}
+            sync_records[k] = {'method': sync_method(session,
+                any(c.get('clock_correction_ms') for c in cameras[:n_grippers]))}
             for c, camera in enumerate(cameras[:n_grippers]):
                 line = (fits.get(pathlib.Path(camera['video_path']).parent.name) or dict()).get('line')
                 if line is not None:

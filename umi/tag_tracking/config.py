@@ -37,6 +37,13 @@ episodes:                             # optional, continuous takes, see umi.tag_
   # gyro_still: 0.04                  # rad/s, gripper still (on the dock)
   # bang_accel: 5.0                   # m/s^2, weaker wrist spike of a bang
   # audio_ratio: 5.0                  # head audio click of a bang
+# QR slate instead (docs/qr_slate_spec.md): episodes and their task interval from the slate's
+# QR codes in the videos (00q_decode_slate.py, 00b_segment_episodes.py), no docking / bangs:
+# episodes:
+#   boundary: slate
+#   max_gap_sec: 0.25
+#   slate_pad_sec: 1.0                # episode = task interval +- this (clipped to the video)
+#   slate_max_extrapolate_sec: 120.0  # head clock line used this far beyond its first / last code seen
 """
 import os
 import json
@@ -46,11 +53,16 @@ from umi.common.cv_util import parse_aruco_config
 from umi.common.gripper_config_util import load_gripper_config
 from umi.tag_tracking.camera_model import FisheyeCamera
 from umi.tag_tracking.wrist_events import DEFAULTS as WRIST_EVENT_DEFAULTS
+from umi.tag_tracking.slate import SLATE_DEFAULTS
 
 
 # max_gap_sec: export; dock_exit_distance: 03t_trim_docking.py (cube to nearest dock tag, m);
-# fixed_trim_sec: 03t_trim_docking.py, if set the task is the episode minus this much at each end
-EPISODE_DEFAULTS = {**WRIST_EVENT_DEFAULTS, 'max_gap_sec': 0.25, 'dock_exit_distance': 0.45, 'fixed_trim_sec': None}
+# fixed_trim_sec: 03t_trim_docking.py, if set the task is the episode minus this much at each end;
+# slate_*: boundary 'slate' (umi.tag_tracking.episodes.segment_slate, umi.tag_tracking.slate.SLATE_DEFAULTS: slate_pad_sec 1.0,
+# slate_max_extrapolate_sec 120.0)
+EPISODE_DEFAULTS = {**WRIST_EVENT_DEFAULTS, 'max_gap_sec': 0.25, 'dock_exit_distance': 0.45, 'fixed_trim_sec': None,
+    **SLATE_DEFAULTS}
+EPISODE_BOUNDARIES = ('dock', 'bang', 'video', 'slate')
 
 
 def load_tag_tracking_config(path: str) -> dict:
@@ -117,17 +129,23 @@ def load_tag_tracking_config(path: str) -> dict:
 
     if 'episodes' in config:
         episodes = config['episodes']
-        assert 'dock_tags' in episodes, "episodes needs dock_tags"
         for key, value in EPISODE_DEFAULTS.items():
             episodes.setdefault(key, value)
+        assert episodes['boundary'] in EPISODE_BOUNDARIES, \
+            f"episodes boundary {episodes['boundary']}: one of {', '.join(EPISODE_BOUNDARIES)}"
         unknown = set(episodes) - set(EPISODE_DEFAULTS) - {'dock_tags'}
         assert len(unknown) == 0, f"unknown episodes settings {unknown}"
-        episodes['dock_tags'] = [int(x) for x in episodes['dock_tags']]
-        static = [b for b in config['bodies'].values() if b['static']]
-        assert len(static) == 1, "episodes need a static environment body"
-        assert set(episodes['dock_tags']) <= set(static[0]['tags']), \
-            "episodes dock_tags must be tags of the static environment body"
-        assert len(gripper_bodies) == 2, "episodes (bang detection) need two gripper bodies"
+        if episodes['boundary'] == 'slate':
+            # QR slate: no docking / bang detection, dock_tags optional
+            episodes['dock_tags'] = [int(x) for x in episodes.get('dock_tags', [])]
+        else:
+            assert 'dock_tags' in episodes, "episodes needs dock_tags"
+            episodes['dock_tags'] = [int(x) for x in episodes['dock_tags']]
+            static = [b for b in config['bodies'].values() if b['static']]
+            assert len(static) == 1, "episodes need a static environment body"
+            assert set(episodes['dock_tags']) <= set(static[0]['tags']), \
+                "episodes dock_tags must be tags of the static environment body"
+            assert len(gripper_bodies) == 2, "episodes (bang detection) need two gripper bodies"
 
     config['corner_noise_path'] = resolve(config['corner_noise'])
     if os.path.isfile(config['corner_noise_path']):

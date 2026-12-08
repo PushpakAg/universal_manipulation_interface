@@ -20,7 +20,9 @@ the episode MCAP files, and where the rest went. From S3 only (the processing lo
    A session without MCAP files but with episode videos (--mp4: <mp4>/<station>/<date>/<task>/report.json,
    15_export_episode_videos.py) is placed from its processing logs (<...>/logs/: 11_trim_docking.log
    episodes per head video, 16_export_plan.log dropped episodes and why, 06_segment_episodes.log
-   rejected stretches), delivered hours from report.json; its long gaps get the reason from the logs.
+   rejected stretches; QR slate sessions (episodes.boundary: slate): no trim_docking, the episodes
+   with their task interval from 06_segment_episodes.log), delivered hours from report.json; its long
+   gaps get the reason from the logs. Log names: LOGS, as run_tag_tracking_pipeline.log_name.
    A session with neither: not processed or failed (--notes adds the reason).
 
 Output: <output>_days.csv (station, day), <output>_tasks.csv (session), <output>_gaps.csv (every gap
@@ -183,11 +185,19 @@ def seconds(mmss: str) -> float:
     return int(m) * 60 + float(s)
 
 
+# the processing logs read, by pipeline step: run_tag_tracking_pipeline.log_name (fixed numbers, the
+# decode_slate step added later did not renumber them; tests/test_report_yield.py checks they agree)
+LOGS = {'segment_episodes': '06_segment_episodes.log', 'trim_docking': '11_trim_docking.log',
+    'export_plan': '16_export_plan.log'}
+
+
 def parse_logs(segment: str, trim: str, plan: str) -> dict:
     """
     A session's episodes per head video (demo folder) from its processing logs:
-    06_segment_episodes.log (rejected stretches), 11_trim_docking.log (episodes with their task
-    interval, or no task), 16_export_plan.log (episodes dropped, with the reason; 'N episodes' kept).
+    06_segment_episodes.log (rejected stretches; QR slate sessions: also the episodes with their
+    task interval), 11_trim_docking.log (episodes with their task interval, or no task; not used for
+    a slate session, where the step is skipped), 16_export_plan.log (episodes dropped, with the
+    reason; 'N episodes' kept).
     Times in seconds of the head video. Returns {'heads': {demo: {'episodes': {k: (start, end)},
     'no_task': {k: (start, end)}, 'dropped': {k: (start, end, reason)}, 'rejected': [(start, end, status)]}},
     'kept': N from the plan log or None}.
@@ -201,10 +211,19 @@ def parse_logs(segment: str, trim: str, plan: str) -> dict:
             continue
         m = re.match(rf'^\s+rejected {MMSS}-{MMSS}: (.+)$', line)
         if m and head:
+            # the status; details after ';' (slate episode number) left out, so reasons count together
             heads[head]['rejected'].append((seconds(f"{m.group(1)}:{m.group(2)}"), seconds(f"{m.group(3)}:{m.group(4)}"),
-                m.group(5).strip()))
+                m.group(5).split(';')[0].strip()))
+            continue
+        # QR slate (00b with boundary slate): episodes with their task interval, as 03t prints them
+        m = re.match(rf'^\s+episode (\d+) \S+: task {MMSS}-{MMSS}', line)
+        if m and head:
+            heads[head]['episodes'][int(m.group(1))] = (seconds(f"{m.group(2)}:{m.group(3)}"),
+                seconds(f"{m.group(4)}:{m.group(5)}"))
+    # a slate session (its 00b summary line, or episodes with a task interval): no trim_docking
+    slate = any(x['episodes'] for x in heads.values()) or re.search(r'^slate: \d+ episodes', segment, re.M) is not None
     pending = list()                                 # 11_trim_docking: a head's episode lines come before its summary
-    for line in trim.splitlines():
+    for line in ('' if slate else trim).splitlines():
         m = re.match(rf'^\s+episode (\d+) \S+: task {MMSS}-{MMSS}', line)
         if m:
             pending.append(('episodes', int(m.group(1)), seconds(f"{m.group(2)}:{m.group(3)}"),
@@ -268,9 +287,8 @@ def mp4_session(folder: str, heads: list, spans: list, items: list):
     report = json.loads(report)
     ok = [e for e in report.get('episodes', []) if e.get('status') == 'ok']
     seconds_ = sum(e.get('frames', 0) for e in ok) / (60000 / 1001)
-    logs = {k: read_optional(f"{folder}/logs/{k}") or '' for k in
-        ('06_segment_episodes.log', '11_trim_docking.log', '16_export_plan.log')}
-    parsed = parse_logs(logs['06_segment_episodes.log'], logs['11_trim_docking.log'], logs['16_export_plan.log'])
+    logs = {step: read_optional(f"{folder}/logs/{name}") or '' for step, name in LOGS.items()}
+    parsed = parse_logs(logs['segment_episodes'], logs['trim_docking'], logs['export_plan'])
     # head demo folders (named by their start time) in time order <-> the session's head videos in time order
     demos = sorted(parsed['heads'], key=lambda d: d.split('_', 2)[-1])
     videos = sorted((h0, t, f_) for t, hs in enumerate(heads) for h0, _, f_ in hs)

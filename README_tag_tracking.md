@@ -261,6 +261,51 @@ mapping and the first take.
 
 Upload per day: `<station>/<date>/head/`, `left/`, `right/`, files unchanged from the cameras.
 
+### QR slate instead of docking and bangs (`episodes.boundary: slate`)
+
+A screen at the station (`tools/slate/slate.html`, see `tools/slate/README.md`) shows two QR codes:
+a running clock and the state of the current / last episode, changed from the keyboard (Space:
+start / end, Esc: cancel a start, D: discard the last episode, Left / Right or digits: task).
+Keep the screen in view of the head camera (and of the wrist cameras at times); the operator
+presses Space at the start and at the end of each episode. Contract: `docs/qr_slate_spec.md`.
+
+This replaces the dock / bang segmentation (no docking, no bangs, no still periods needed) and the
+docking trim (`03t_trim_docking.py`): the episodes and their task interval come from the slate.
+
+```yaml
+episodes:
+  boundary: slate
+  max_gap_sec: 0.25
+  slate_pad_sec: 1.0                # episode = task interval +- this, clipped to the video
+  slate_max_extrapolate_sec: 120.0  # a head clock line is used this far beyond its first / last code seen
+```
+
+(`dock_tags` not needed.) The pipeline then runs `decode_slate` (`00q_decode_slate.py`: every
+video's QR codes -> `tag_tracking/slate.json`, clock line per video and slate session) before
+`segment_episodes`, which builds `tag_tracking/episodes.json` from `slate.json` only: the
+separator codes seen in any video (head or wrist) give the episodes, each placed in the head video
+whose clock line covers it, `task_start` / `task_end` at the start / end keypress, plus
+`episode_id`, `task_id`, `slate_sid`. Rejected (in the log and `episodes.json`): `discard`,
+`unseen_end` (only the start seen), `no_slate_line` (no head clock line covers it), `spans_videos`;
+episodes in no head video under `unplaced`. `trim_docking` is skipped; the later steps are unchanged.
+
+Sync without audio: in slate mode the slate clock also replaces the audio sync. `decode_slate`
+writes `<session>/sync_offsets.json` (per video `offset_sec` from the timecode start, as in
+`audio_sync_offsets.json`, from its clock line and the slate's unix time in every clock code), and
+`audio_sync` is skipped; every later step reads the video start times from `sync_offsets.json`
+(`umi.tag_tracking.session.get_session_videos` uses it whenever it exists). So:
+
+- show the clock QR to **every camera at least once per recording** (head and both wrists, a
+  glance of ~1 s is enough; a few s give a better line). A video that never sees it has no
+  offset and its whole recording is left out (`never saw the clock: ...` in
+  `logs/05q_decode_slate.log`);
+- GoPro chapter files (a long recording split by the camera) need the glance only once: a file
+  without a clock line inherits the start of the previous / next file of the same camera when the
+  timecodes are contiguous (within `--chapter_gap_sec`, default 2 s).
+
+A leftover `sync_offsets.json` would override the audio sync: `segment_episodes` fails if it
+exists while `episodes.boundary` is not `slate` (delete it or set `boundary: slate`).
+
 ## Session layout
 
 ```
@@ -333,7 +378,7 @@ python scripts_tag_tracking/calibrate_setup.py -i <session> -c <config> -o examp
 `check_wrist_events.py` plots the episode detection to `<session>/tag_tracking/wrist_events/`;
 tune the `episodes` section if episodes are missed. A recording with a video the audio sync
 rejects (`failed` in `logs/04_audio_sync.log`) is left out whole, with a warning
-(`left out, a video of the recording has no audio sync offset`): its episodes cannot be synced.
+(`left out, a video of the recording has no sync offset (audio_sync_offsets.json)`): its episodes cannot be synced.
 
 Check `setup_<station>/report.json`: `cube_to_wrist` spread of a few mm and most estimates
 inliers; for a station in a room mapped before, the tag map should agree with the earlier one
@@ -366,9 +411,10 @@ The session used for the setup calibration continues with `-sf use_setup`. The e
 | `-nr` | skip the render step |
 | `--start_from <step>` / `--stop_after <step>` | run a range of steps |
 
-Steps: `sort_videos imu wrist_tags gripper_range audio_sync head_tags segment_episodes use_setup
-calibrate_bodies track_bodies fuse_head_imu trim_docking gripper_tcp sync_wrists fuse_grippers render export_plan`.
-Logs: `<session>/logs/`.
+Steps: `sort_videos imu wrist_tags gripper_range audio_sync head_tags decode_slate segment_episodes use_setup
+calibrate_bodies track_bodies fuse_head_imu trim_docking gripper_tcp sync_wrists fuse_grippers render export_plan`
+(`decode_slate` only with `episodes.boundary: slate`, which skips `audio_sync` and `trim_docking`).
+Logs: `<session>/logs/<nn>_<step>.log` (numbers as before `decode_slate` was added: `05q_decode_slate.log`).
 
 All sessions of a station in one run (`scripts_tag_tracking/process_station.py`):
 
@@ -691,6 +737,8 @@ above); the processed session directories are not in the repository.
 | Path | |
 |---|---|
 | `<session>/tag_tracking/episodes.json` | episodes per head video (head video seconds), task interval without docking |
+| `<session>/tag_tracking/slate.json` | QR slate codes per video, clock lines (`episodes.boundary: slate`) |
+| `<session>/sync_offsets.json` | per video start offset from the slate clock, replaces `audio_sync_offsets.json` (`episodes.boundary: slate`) |
 | `<session>/tag_tracking/wrist_sync.json` | wrist clock corrections and sync accuracy |
 | `<session>/demos/demo_<head>/tag_tracking.pkl` | head, cube and fused gripper poses |
 | `<session>/dataset_plan.pkl` | episodes in the UMI dataset plan format |

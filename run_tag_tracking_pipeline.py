@@ -13,14 +13,15 @@ sort_videos:       scripts_slam_pipeline/00_process_videos.py --strict  -> demos
 imu:               scripts_slam_pipeline/01_extract_gopro_imu.py        -> demos/*/imu_data.json
 wrist_tags:        scripts_slam_pipeline/04_detect_aruco.py --wrist_only -> wrist demos/*/tag_detection.pkl
 gripper_range:     scripts_slam_pipeline/05_run_calibrations.py --skip_slam_tag -> demos/gripper_calibration*/gripper_range.json
-audio_sync:        scripts_slam_pipeline/06a_estimate_audio_sync.py     -> audio_sync_offsets.json
+audio_sync:        scripts_slam_pipeline/06a_estimate_audio_sync.py     -> audio_sync_offsets.json (not if episodes.boundary: slate)
 head_tags:         scripts_tag_tracking/00_detect_tag_corners.py        -> head demos/*/tag_corners.pkl
+decode_slate:      scripts_tag_tracking/00q_decode_slate.py             -> tag_tracking/slate.json, sync_offsets.json (if episodes.boundary: slate)
 segment_episodes:  scripts_tag_tracking/00b_segment_episodes.py         -> tag_tracking/episodes.json (if episodes configured)
 use_setup:         scripts_tag_tracking/00c_use_setup.py                -> tag_tracking/bodies.json, gripper_tcp.json (if setup_calibration configured)
 calibrate_bodies:  scripts_tag_tracking/02_calibrate_bodies.py          -> tag_tracking/bodies.json (without setup_calibration)
 track_bodies:      scripts_tag_tracking/03_track_bodies.py              -> head demos/*/tag_tracking.pkl (episodes +- 0.5 s)
 fuse_head_imu:     scripts_tag_tracking/03b_fuse_head_imu.py            -> tag_tracking.pkl refined per episode (if head_imu configured)
-trim_docking:      scripts_tag_tracking/03t_trim_docking.py             -> tag_tracking/episodes.json task_start / task_end, docking removed (if episodes configured)
+trim_docking:      scripts_tag_tracking/03t_trim_docking.py             -> tag_tracking/episodes.json task_start / task_end, docking removed (if episodes configured, not slate)
 sync_wrists:       scripts_tag_tracking/03s_sync_wrists.py              -> tag_tracking/wrist_sync.json wrist clock corrections (if episodes and gripper_imu configured)
 fuse_grippers:     scripts_tag_tracking/03c_fuse_gripper_imu.py         -> tag_tracking.pkl gripper poses: wrist IMU + wrist env tags + head (if gripper_imu configured)
 gripper_tcp:       scripts_tag_tracking/05_calibrate_gripper_tcp.py     -> tag_tracking/gripper_tcp.json (without setup_calibration)
@@ -32,7 +33,14 @@ synchronized frame ranges and the gripper widths need; the head tracking of the 
 motion sync measures from it), fuse_grippers and render are skipped, export_plan runs
 with --ignore_poses (every episode kept whole, poses not used).
 
-Each step's output is shown and written to <session>/logs/<nn>_<name>.log.
+Each step's output is shown and written to <session>/logs/<nn>_<name>.log (log_name: the numbers
+stay as before decode_slate was added, decode_slate writes 05q_decode_slate.log; report_yield.py
+reads the logs by these names).
+With episodes.boundary: slate (QR slate, docs/qr_slate_spec.md) the episodes, their task interval and
+the session sync come from the slate: decode_slate runs and writes sync_offsets.json, which replaces
+audio_sync_offsets.json (umi.tag_tracking.session.get_session_videos uses it whenever it exists);
+audio_sync and trim_docking are skipped. Every camera must see the clock QR at least once per
+recording (GoPro chapter files inherit it from the adjacent chapter).
 sort_videos, imu, wrist_tags and head_tags skip videos whose output exists;
 the other steps always rerun. --start_from / --stop_after select a range of steps.
 
@@ -57,10 +65,23 @@ import click
 import subprocess
 import yaml
 
-STEP_NAMES = ['sort_videos', 'imu', 'wrist_tags', 'gripper_range', 'audio_sync', 'head_tags',
+STEP_NAMES = ['sort_videos', 'imu', 'wrist_tags', 'gripper_range', 'audio_sync', 'head_tags', 'decode_slate',
     'segment_episodes', 'use_setup', 'calibrate_bodies', 'track_bodies', 'fuse_head_imu', 'trim_docking', 'gripper_tcp', 'sync_wrists',
     'fuse_grippers',
     'render', 'export_plan']
+
+# steps added later, with a fixed log number so the other steps' log names do not change
+# (logs of earlier runs, report_yield.py)
+ADDED_STEP_LOGS = {'decode_slate': '05q'}
+
+
+def log_name(name: str) -> str:
+    """
+    Log file name of a step: <nn>_<name>.log, nn its index among the steps without ADDED_STEP_LOGS.
+    """
+    if name in ADDED_STEP_LOGS:
+        return f"{ADDED_STEP_LOGS[name]}_{name}.log"
+    return f"{[x for x in STEP_NAMES if x not in ADDED_STEP_LOGS].index(name):02d}_{name}.log"
 
 
 # %%
@@ -100,7 +121,7 @@ def run(script_path, args, log_path):
 @click.option('-vo', '--videos_only', is_flag=True, default=False,
     help='Episode videos only: skip fuse_grippers and render, export_plan with --ignore_poses')
 @click.option('-j', '--num_workers', type=int, default=None,
-    help='Parallel processes for imu, wrist_tags, audio_sync, head_tags, track_bodies and fuse_head_imu, default all cores')
+    help='Parallel processes for imu, wrist_tags, audio_sync, head_tags, decode_slate, track_bodies and fuse_head_imu, default all cores')
 def main(session_dir, config, camera_intrinsics, start_from, stop_after, no_render, videos_only, num_workers):
     root_dir = pathlib.Path(__file__).parent
     slam_dir = root_dir.joinpath('scripts_slam_pipeline')
@@ -139,6 +160,7 @@ def main(session_dir, config, camera_intrinsics, start_from, stop_after, no_rend
                 [session, '--gripper_config', gripper_config, '--skip_slam_tag']),
             'audio_sync': (slam_dir.joinpath('06a_estimate_audio_sync.py'), ['--input', session] + workers),
             'head_tags': (tag_dir.joinpath('00_detect_tag_corners.py'), tag_args + workers),
+            'decode_slate': (tag_dir.joinpath('00q_decode_slate.py'), tag_args + workers),
             'segment_episodes': (tag_dir.joinpath('00b_segment_episodes.py'), tag_args),
             'use_setup': (tag_dir.joinpath('00c_use_setup.py'), tag_args),
             'calibrate_bodies': (tag_dir.joinpath('02_calibrate_bodies.py'), tag_args),
@@ -153,13 +175,18 @@ def main(session_dir, config, camera_intrinsics, start_from, stop_after, no_rend
                 tag_args + (['--ignore_poses'] if videos_only else [])),
         }
         assert set(steps) == set(STEP_NAMES)  # steps run in STEP_NAMES order
+        # QR slate: episodes and their task interval from the slate (docs/qr_slate_spec.md)
+        slate = (config_yaml.get('episodes') or dict()).get('boundary') == 'slate'
         skip = {
+            'audio_sync': "slate sync: sync_offsets.json from decode_slate" if slate else None,
+            'decode_slate': None if slate else "episodes.boundary is not slate",
             'fuse_head_imu': None if 'head_imu' in config_yaml else "no head_imu in config",
             'segment_episodes': None if 'episodes' in config_yaml else "no episodes in config (one take = one demo)",
             'render': "--no_render" if no_render else "--videos_only" if videos_only else None,
             'fuse_grippers': "--videos_only (no gripper poses)" if videos_only
                 else None if 'gripper_imu' in config_yaml else "no gripper_imu in config",
-            'trim_docking': None if 'episodes' in config_yaml else "no episodes in config",
+            'trim_docking': "task interval from the slate" if slate
+                else None if 'episodes' in config_yaml else "no episodes in config",
             'sync_wrists': None if ('gripper_imu' in config_yaml and 'episodes' in config_yaml)
                 else "needs episodes and gripper_imu in config",
             # setup calibration (calibrate_setup.py) replaces per-session calibration
@@ -168,12 +195,12 @@ def main(session_dir, config, camera_intrinsics, start_from, stop_after, no_rend
             'gripper_tcp': "using setup_calibration" if 'setup_calibration' in config_yaml else None,
         }
 
-        for i, name in enumerate(STEP_NAMES[first:last + 1], start=first):
+        for name in STEP_NAMES[first:last + 1]:
             if skip.get(name) is not None:
                 print(f"Skipping {name}: {skip[name]}")
                 continue
             script_path, args = steps[name]
-            run(script_path, args, log_dir.joinpath(f"{i:02d}_{name}.log"))
+            run(script_path, args, log_dir.joinpath(log_name(name)))
         print(f"Done {session.name}: steps {start_from} to {stop_after}, logs in {log_dir}")
 
 # %%

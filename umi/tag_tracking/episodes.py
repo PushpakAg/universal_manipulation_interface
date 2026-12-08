@@ -5,6 +5,8 @@ camera's raw tag detections, before any tag tracking; see
 umi.tag_tracking.wrist_events for the rules and validated defaults.
 
 segment_take: one head camera take -> idle periods, bangs, episodes.
+segment_slate: instead, the episodes of a session from its QR slate (tag_tracking/slate.json,
+    docs/qr_slate_spec.md), with their task interval.
 frame_labels: per frame label for rendering.
 All times are seconds on the head video's clock (its frame times in tag_corners.pkl).
 """
@@ -13,6 +15,7 @@ import pickle
 import numpy as np
 from umi.common.audio_sync_util import read_audio_mono
 from umi.tag_tracking.imu import load_imu
+from umi.tag_tracking.slate import SLATE_DEFAULTS, episodes_from_separators, video_time
 from umi.tag_tracking.wrist_events import (DEFAULTS, gyro_rms, still_mask, accel_highpass, accel_peaks, robust_line,
     joint_spikes, docked_near, merge_bangs, audio_onset_ratio, audio_clicks, estimate_audio_lag, max_near,
     docked_view, idle_periods, episodes_from_events, episodes_from_idle, bang_click, click_offset, wrist_clock_line, wrist_clock_offset_ms, robust_drift_line)
@@ -215,6 +218,139 @@ def segment_take(head: dict, gripper_wrists: Sequence[List[dict]], cube_tags: Se
             'joint': joint, 'stretches': stretches, 'take_end': take_end
         }
     }
+
+
+def empty_video_result() -> dict:
+    """
+    A head video's entry of episodes.json without docking / bang detection (QR slate):
+    the keys segment_take gives, empty.
+    """
+    return {'episodes': [], 'rejected': [], 'idle': [], 'bangs': [], 'bang_strengths': [], 'bang_wrist_dt_ms': [],
+        'audio_clock': dict(), 'audio_lag': None, 'audio_lag_drift_ms_per_min': None, 'wrist_dt_ms': None,
+        'n_lag_pairs': 0, 'n_clicks': 0}
+
+
+def segment_slate(slate: dict, durations: Dict[str, float], params: Dict) -> dict:
+    """
+    Episodes of a session from its QR slate (docs/qr_slate_spec.md, Segmentation):
+    the separators seen in any video (head or wrist) give the episodes in slate time
+    (umi.tag_tracking.slate.episodes_from_separators); each is placed in the head video
+    whose clock line of the same SID covers its start and end (within
+    slate_max_extrapolate_sec of the line's first / last code seen, and inside the video).
+    slate: tag_tracking/slate.json (00q_decode_slate.py).
+    durations: head video name -> its length (s), the head videos to segment.
+    params: SLATE_DEFAULTS keys (the episodes section of the config).
+
+    Returns {'videos': {head name: entry}, 'unplaced': [...]}, entry as segment_take's
+    (empty_video_result) with
+        episodes: [{'start', 'end' (task -/+ slate_pad_sec, clipped to the video), 'active_start',
+            'active_end', 'task_start', 'task_end' (head video seconds, video_time of the
+            separator's tau_start / tau_end), 'task_boundary' ['slate', 'slate'], 'task_removed',
+            'task_review' [], 'n_bangs' 0, 'audio_clock' {}, 'episode_id' (slate episode number N),
+            'task_id', 'slate_sid', 'slate_residual_ms' (clock line fit)}], by start;
+        rejected: [{'active_start', 'active_end', 'status', 'n_bangs' 0, 'episode_id', 'task_id',
+            'slate_sid'}]: status 'discard' (DISCARD), 'unseen_end' (only REC seen; to the clock line's
+            last code seen), 'spans_videos' (start and end in different head videos: in each, the
+            part inside it), 'no_slate_line' (one end not covered by any head clock line: the end
+            that is, if any), 'conflict' (different separators for the same episode, never placed);
+        slate_lines: per SID the head clock line (fit_clock_line output).
+    unplaced: the episodes / problems not in any head video: [{'slate_sid', 'episode_id', 'task_id',
+        'status', 'tau_start', 'tau_end' (ms or None)}], status as above or 'missing' (an episode
+        number never seen).
+    """
+    params = {**SLATE_DEFAULTS, **params}
+    pad, extrapolate = params['slate_pad_sec'], params['slate_max_extrapolate_sec']
+    slate_videos = slate['videos']
+    readings = [r for video in slate_videos.values() for r in video.get('separators', [])]
+    episodes, problems = episodes_from_separators(readings)
+
+    results = {name: empty_video_result() for name in durations}
+    lines = dict()   # head name -> sid -> clock line
+    for name in durations:
+        clock = slate_videos.get(name, dict()).get('clock', dict())
+        lines[name] = {sid: x['line'] for sid, x in clock.items() if x.get('line') is not None}
+        results[name]['slate_lines'] = lines[name]
+
+    def covering(sid, tau):
+        """
+        (beyond, head name, v): head videos whose clock line of sid covers slate time tau (ms);
+        beyond: seconds outside the line's observed span.
+        """
+        out = list()
+        if tau is None:
+            return out
+        for name, by_sid in lines.items():
+            if sid not in by_sid:
+                continue
+            line = by_sid[sid]
+            v = video_time(line, tau)
+            beyond = max(line['first'] - v, v - line['last'], 0.0)
+            if beyond <= extrapolate and 0.0 <= v <= durations[name]:
+                out.append((beyond, name, v))
+        return sorted(out)
+
+    unplaced = list()
+
+    def reject(e, status, tau_start, tau_end):
+        """
+        A rejected episode in the head video(s) covering its start / end, else unplaced.
+        """
+        sid = e['sid']
+        info = {'n_bangs': 0, 'episode_id': int(e['episode']), 'task_id': e.get('task'), 'slate_sid': sid}
+        at_start, at_end = covering(sid, tau_start), covering(sid, tau_end)
+        both = [(b0 + b1, name, v0, v1) for b0, name, v0 in at_start for b1, n1, v1 in at_end if n1 == name]
+        if both:
+            _, name, v0, v1 = min(both)
+            stretches = [(name, v0, v1)]
+        elif at_start or at_end:
+            stretches = list()
+            if at_start:
+                _, name, v0 = at_start[0]
+                # no end seen (unseen_end): up to the last code of the clock line seen
+                end = durations[name] if tau_end is not None else min(durations[name], max(v0, lines[name][sid]['last']))
+                stretches.append((name, v0, end))
+            if at_end:
+                _, name, v1 = at_end[0]
+                stretches.append((name, 0.0, v1))
+        else:
+            unplaced.append({'slate_sid': sid, 'episode_id': int(e['episode']), 'task_id': e.get('task'),
+                'status': status, 'tau_start': tau_start, 'tau_end': tau_end})
+            return
+        for name, a, b in stretches:
+            results[name]['rejected'].append({'active_start': float(a), 'active_end': float(b), 'status': status, **info})
+
+    for e in episodes:
+        if e['status'] == 'DISCARD':
+            reject(e, 'discard', e['tau_start'], e['tau_end'])
+            continue
+        at_start, at_end = covering(e['sid'], e['tau_start']), covering(e['sid'], e['tau_end'])
+        both = [(b0 + b1, name, v0, v1) for b0, name, v0 in at_start for b1, n1, v1 in at_end if n1 == name]
+        if not both:
+            reject(e, 'spans_videos' if at_start and at_end else 'no_slate_line', e['tau_start'], e['tau_end'])
+            continue
+        _, name, task_start, task_end = min(both)
+        line = lines[name][e['sid']]
+        start, end = max(0.0, task_start - pad), min(durations[name], task_end + pad)
+        results[name]['episodes'].append({
+            'start': float(start), 'end': float(end),
+            'active_start': float(task_start), 'active_end': float(task_end),
+            'task_start': float(task_start), 'task_end': float(task_end),
+            'task_boundary': ['slate', 'slate'], 'task_removed': [float(task_start - start), float(end - task_end)],
+            'task_review': [],
+            'n_bangs': 0, 'audio_clock': dict(),
+            'episode_id': int(e['episode']), 'task_id': int(e['task']), 'slate_sid': e['sid'],
+            'slate_residual_ms': line.get('residual_ms')})
+    for p in problems:
+        e = {'sid': p['sid'], 'episode': p['episode'], 'task': p.get('task')}
+        if p['problem'] == 'unseen_end':
+            reject(e, 'unseen_end', p['tau_start'], None)
+        else:   # missing: nothing known; conflict: not trusted
+            unplaced.append({'slate_sid': p['sid'], 'episode_id': int(p['episode']), 'task_id': p.get('task'),
+                'status': p['problem'], 'tau_start': p.get('tau_start'), 'tau_end': p.get('tau_end')})
+    for result in results.values():
+        result['episodes'].sort(key=lambda x: x['start'])
+        result['rejected'].sort(key=lambda x: x['active_start'])
+    return {'videos': results, 'unplaced': unplaced}
 
 
 def frame_labels(times: np.ndarray, video_result: dict, bang_window: float = 0.15) -> List[str]:

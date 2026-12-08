@@ -1,0 +1,122 @@
+"""
+Quick check of the QR slate on loose camera files (no session, no config):
+decodes the clock and separator QR codes in each video (the scan of
+scripts_tag_tracking/00q_decode_slate.py), fits each video's clock line, and
+prints per video what it saw, the start time offsets between the videos (same
+slate session SID) and the episodes with their times in every video.
+
+python tools/slate/check_videos.py head/GX010123.MP4 left/GX010456.MP4 right/GX010789.MP4
+python tools/slate/check_videos.py *.MP4 --readout_ms 8.0 --json slate_check.json
+
+--readout_ms: rolling shutter readout (GoPro SensorReadoutTime); default read
+with ExifTool when available, else 0 (sub-ms offsets then carry readout * QR row).
+"""
+import sys
+import os
+import importlib.util
+import json
+import pathlib
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.append(ROOT_DIR)
+
+import click
+import numpy as np
+from umi.tag_tracking.slate import episodes_from_separators, video_time
+
+
+def load_decoder():
+    spec = importlib.util.spec_from_file_location(
+        'decode_slate', os.path.join(ROOT_DIR, 'scripts_tag_tracking', '00q_decode_slate.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def readout_seconds(path: str, readout_ms):
+    if readout_ms is not None:
+        return readout_ms * 1e-3, 'given'
+    try:
+        from umi.common.exiftool_util import ExifTool
+        with ExifTool() as et:
+            meta = list(et.get_metadata(path))[0]
+        value = meta.get('QuickTime:SensorReadoutTime')
+        if value not in (None, ''):
+            return float(value) * 1e-3, 'SensorReadoutTime'
+    except Exception:
+        pass
+    return 0.0, 'unknown (0)'
+
+
+def mmss(t: float) -> str:
+    return f"{int(t // 60):02d}:{t % 60:06.3f}"
+
+
+@click.command()
+@click.argument('videos', nargs=-1, required=True)
+@click.option('--readout_ms', type=float, default=None, help='Rolling shutter readout (ms), default from metadata or 0')
+@click.option('--coarse_sec', type=float, default=0.5, help='Coarse pass: one frame scanned every this many s')
+@click.option('--json', 'json_path', default=None, help='Write the per video results to this json')
+def main(videos, readout_ms, coarse_sec, json_path):
+    dq = load_decoder()
+    results = dict()
+    for path in videos:
+        name = pathlib.Path(path).name
+        readout, readout_source = readout_seconds(path, readout_ms)
+        scan = dq.scan_video(path, coarse_sec=coarse_sec)
+        r = dq.summarize_scan(scan, readout)
+        results[path] = r
+        print(f"\n== {path}  ({scan['fps']:.3f} fps, {scan['n_frames']} frames, "
+              f"{scan['n_frames'] / scan['fps']:.1f} s, scanned {scan['n_scanned']} frames in {scan['seconds']:.0f} s, "
+              f"readout {readout * 1e3:.2f} ms {readout_source})")
+        if not r['clock']:
+            print("   clock QR: never decoded")
+        for sid, c in r['clock'].items():
+            line = c['line']
+            t = np.array(c['times'])
+            seen = f"{len(t)} frames, {mmss(t.min())}-{mmss(t.max())}"
+            if line is None:
+                print(f"   clock SID {sid} station {c['station']}: {seen}, no line (too few codes)")
+                continue
+            print(f"   clock SID {sid} station {c['station']}: {seen}; line a {line['a']:.6f} s, b {line['b']:.8f}"
+                  f"{' (fitted)' if line['rate_fitted'] else ' (fixed 1)'}, residual {line['residual_ms']:.2f} ms, "
+                  f"{line['n_inliers']}/{line['n']} inliers, {line['n_transitions']} transitions, "
+                  f"code period {line.get('period_ms', float('nan')):.2f} ms")
+        for s in r['separators']:
+            print(f"   separator {mmss(s['first_time'])}-{mmss(s['last_time'])} ({s['n_frames']} frames): {s['text']}")
+
+    # start offsets between videos of the same SID: video time 0 in slate time
+    sids = sorted({sid for r in results.values() for sid in r['clock']})
+    for sid in sids:
+        starts = {p: r['clock'][sid]['line']['a'] for p, r in results.items()
+                  if sid in r['clock'] and r['clock'][sid]['line'] is not None}
+        if len(starts) < 2:
+            continue
+        ref = next(iter(starts))
+        print(f"\nstart offsets (SID {sid}), video time 0 relative to {pathlib.Path(ref).name}:")
+        for p, a in starts.items():
+            print(f"   {pathlib.Path(p).name}: {(a - starts[ref]) * 1e3:+.2f} ms")
+
+    readings = [s for r in results.values() for s in r['separators']]
+    episodes, problems = episodes_from_separators(readings)
+    print(f"\nepisodes: {len(episodes)}")
+    for e in episodes:
+        print(f"   SID {e['sid']} episode {e['episode']} task {e['task']} {e['status']}: "
+              f"{(e['tau_end'] - e['tau_start']) / 1e3:.2f} s")
+        for p, r in results.items():
+            c = r['clock'].get(e['sid'])
+            if c is None or c['line'] is None:
+                continue
+            a, b = video_time(c['line'], e['tau_start']), video_time(c['line'], e['tau_end'])
+            print(f"      {pathlib.Path(p).name}: {mmss(a)} - {mmss(b)}")
+    for q in problems:
+        print(f"   problem: {q}")
+
+    if json_path:
+        json.dump({'videos': results, 'episodes': episodes, 'problems': problems},
+            open(json_path, 'w'), indent=1, default=float)
+        print(f"\nwritten {json_path}")
+
+
+if __name__ == '__main__':
+    main()

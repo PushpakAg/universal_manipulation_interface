@@ -48,6 +48,7 @@ from umi.common.exiftool_util import ExifTool
 from umi.common.hevc_util import cut_from, is_keyframe, video_messages
 from umi.tag_tracking.camera_metadata import camera_record
 from umi.tag_tracking.config import load_tag_tracking_config
+from umi.tag_tracking.session import sync_method
 
 rhoda = importlib.import_module('14_export_rhoda')
 SYNC_METHOD = 'audio cross-correlation, wrist motion refinement'     # as 07_export_mcap.py
@@ -135,8 +136,8 @@ def export_episode(k: int, plan_episode: dict, demos_dir: pathlib.Path, task: st
             for g, gripper in enumerate(plan_episode['grippers'])}
         rhoda.write_widths_and_meta(folder, rec, files, widths,
             {role: records[c['video_path']] for role, c in cameras},
-            SYNC_METHOD if any(c.get('clock_correction_ms') for _, c in cameras[:len(plan_episode['grippers'])])
-            else 'audio cross-correlation')
+            sync_method(demos_dir.parent,
+                any(c.get('clock_correction_ms') for _, c in cameras[:len(plan_episode['grippers'])])))
         r = {'files': files, 'n_frames': n, 'fps': fps, 'sync_index': {role: 0 for role in files}}
         with_mosaic = make_mosaic and all(x in files for x in ('head', 'right', 'left'))
         if with_mosaic:

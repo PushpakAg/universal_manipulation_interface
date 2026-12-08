@@ -13,6 +13,8 @@ Settings: the 'episodes' section of the tag tracking config.
 Requires: wrist demos/*/imu_data.json (01_extract_gopro_imu.py),
 audio_sync_offsets.json (06a_estimate_audio_sync.py),
 head demos/*/tag_corners.pkl (00_detect_tag_corners.py).
+Fails if <session>/sync_offsets.json (slate sync, 00q_decode_slate.py) exists: get_session_videos
+would use it instead of the audio sync.
 Writes <session>/tag_tracking/episodes.json, times in seconds of each head video:
 {
   "parameters": {...},
@@ -32,6 +34,19 @@ Writes <session>/tag_tracking/episodes.json, times in seconds of each head video
 }
 Plots and per-bang details: scripts_tag_tracking/check_wrist_events.py.
 
+QR slate (episodes.boundary: slate, docs/qr_slate_spec.md): instead of all the above, the episodes
+come from tag_tracking/slate.json (00q_decode_slate.py) only (umi.tag_tracking.episodes.segment_slate):
+the separator QR codes seen in any video give the episodes in slate time, each placed in the head
+video whose clock line covers it; no wrist IMU, audio or tag corners read. Every episode gets its
+task interval ("task_start", "task_end" from the separator's start / end keypress, so
+03t_trim_docking.py is not run), "start" / "end" = task -/+ slate_pad_sec, and "episode_id",
+"task_id", "slate_sid", "slate_residual_ms"; "n_bangs" 0, "audio_clock" {}, "idle" and "bangs" [];
+"rejected" with the status discard, unseen_end, no_slate_line, spans_videos (and "episode_id",
+"task_id", "slate_sid"); per head video "slate_lines" (its clock lines per SID); top level
+"unplaced": episodes / problems (missing, conflict) not in any head video.
+The video start times come from sync_offsets.json (00q_decode_slate.py, the slate clock), not from
+audio_sync_offsets.json.
+
 python scripts_tag_tracking/00b_segment_episodes.py -i data_workspace/session -c umi_calib/tag_tracking.yaml
 """
 # %%
@@ -48,8 +63,8 @@ import pathlib
 import click
 import numpy as np
 from umi.tag_tracking.config import load_tag_tracking_config
-from umi.tag_tracking.session import get_session_videos, overlapping, gripper_heads
-from umi.tag_tracking.episodes import segment_take
+from umi.tag_tracking.session import get_session_videos, overlapping, gripper_heads, SLATE_OFFSETS_FILE
+from umi.tag_tracking.episodes import segment_take, segment_slate
 
 
 def mmss(t):
@@ -118,6 +133,54 @@ def print_summary(name, result):
             print(f"  both still, head did not see the dock: {mmss(p['start'])}-{mmss(p['end'])}")
 
 
+def print_slate_summary(name, result):
+    """
+    A head video's slate episodes: the episode lines as 03t_trim_docking.py prints them (report_yield.py
+    reads both), rejected lines as for segment_take.
+    """
+    episodes = result['episodes']
+    durations = [e['task_end'] - e['task_start'] for e in episodes]
+    lines = result.get('slate_lines', dict())
+    print(f"{name}: {len(episodes)} episodes"
+        + (f" ({min(durations):.1f}-{max(durations):.1f}s, total {sum(durations):.0f}s)" if durations else '')
+        + f", {len(result['rejected'])} rejected stretches; slate clock lines: "
+        + (', '.join(f"{sid} {mmss(x['first'])}-{mmss(x['last'])} residual {x['residual_ms']:.1f} ms"
+            for sid, x in lines.items()) or 'none'))
+    for k, e in enumerate(episodes):
+        print(f"  episode {k + 1} {mmss(e['start'])}-{mmss(e['end'])}: task {mmss(e['task_start'])}-{mmss(e['task_end'])} "
+            f"({e['task_end'] - e['task_start']:.1f}s; slate {e['slate_sid']} episode {e['episode_id']}, task {e['task_id']})")
+    for r in result['rejected']:
+        print(f"  rejected {mmss(r['active_start'])}-{mmss(r['active_end'])}: {r['status']}; "
+            f"slate {r['slate_sid']} episode {r['episode_id']}, task {r['task_id']}")
+
+
+def segment_session_slate(session, config, videos):
+    """
+    Episodes from tag_tracking/slate.json (episodes.boundary: slate); returns (videos, unplaced).
+    """
+    slate_path = session.joinpath('tag_tracking', 'slate.json')
+    assert slate_path.is_file(), f"episodes boundary slate: no {slate_path}, run 00q_decode_slate.py first"
+    slate = json.load(slate_path.open('r'))
+    serials = [b['gripper_camera'] for b in config['bodies'].values() if 'gripper_camera' in b]
+    heads = gripper_heads(videos, config['head_camera'], serials)
+    missing = [h['name'] for h in heads if h['name'] not in slate['videos']]
+    if missing:
+        print(f"WARNING not in slate.json (no slate clock line, no episodes): {', '.join(missing)}; rerun 00q_decode_slate.py")
+    params = {k: config['episodes'][k] for k in ('slate_pad_sec', 'slate_max_extrapolate_sec')}
+    result = segment_slate(slate, {h['name']: float(h['n_frames'] / h['fps']) for h in heads}, params)
+    for name, x in result['videos'].items():
+        print_slate_summary(name, x)
+    for u in result['unplaced']:
+        when = '' if u['tau_start'] is None else f" at slate time {u['tau_start'] / 1e3:.1f}" + \
+            ('' if u['tau_end'] is None else f"-{u['tau_end'] / 1e3:.1f}") + ' s'
+        print(f"not in any head video: slate {u['slate_sid']} episode {u['episode_id']}{when}: {u['status']}")
+    n = sum(len(x['episodes']) for x in result['videos'].values())
+    total = sum(e['task_end'] - e['task_start'] for x in result['videos'].values() for e in x['episodes'])
+    print(f"slate: {n} episodes in {len(result['videos'])} head videos (total {total:.0f}s), "
+        f"{sum(len(x['rejected']) for x in result['videos'].values())} rejected, {len(result['unplaced'])} not placed")
+    return result['videos'], result['unplaced']
+
+
 # %%
 @click.command()
 @click.option('-i', '--input', required=True, help='Session directory')
@@ -126,9 +189,19 @@ def main(input, config):
     session = pathlib.Path(os.path.expanduser(input)).absolute()
     config = load_tag_tracking_config(config)
     assert 'episodes' in config, "tag tracking config needs an episodes section"
+    slate_offsets = session.joinpath(SLATE_OFFSETS_FILE)
+    if config['episodes']['boundary'] != 'slate' and slate_offsets.is_file():
+        raise click.ClickException(f"{SLATE_OFFSETS_FILE} (slate) present but episodes.boundary is not slate: "
+            f"delete it or set boundary: slate ({slate_offsets})")
+    videos = get_session_videos(session)
+    output = session.joinpath('tag_tracking', 'episodes.json')
+    if config['episodes']['boundary'] == 'slate':
+        results, unplaced = segment_session_slate(session, config, videos)
+        json.dump({'parameters': config['episodes'], 'videos': results, 'unplaced': unplaced}, output.open('w'), indent=2)
+        print(f"Saved to {output}")
+        return
     params = {k: v for k, v in config['episodes'].items() if k not in ('dock_tags', 'max_gap_sec', 'dock_exit_distance', 'fixed_trim_sec')}
     inputs = take_inputs(config)
-    videos = get_session_videos(session)
 
     results = dict()
     for head in gripper_heads(videos, config['head_camera'], inputs['serials']):
@@ -139,7 +212,6 @@ def main(input, config):
         results[head['name']] = result
         print_summary(head['name'], result)
 
-    output = session.joinpath('tag_tracking', 'episodes.json')
     output.parent.mkdir(parents=True, exist_ok=True)
     json.dump({'parameters': config['episodes'], 'videos': results}, output.open('w'), indent=2)
     print(f"Saved to {output}")

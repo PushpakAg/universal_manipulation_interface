@@ -1,0 +1,132 @@
+# QR slate (station screen)
+
+`slate.html` shows two QR codes side by side on a screen at the station:
+
+- left, **clock QR**: `C/<SID>/<STATION>/<T>/<U>`, a new code every `K` screen refreshes
+  (K chosen automatically from the measured refresh rate, see [Screen](#screen));
+- right, **separator QR**: `E/<SID>/<STATION>/<N>/<TASK>/<TS>/<TE>/<STATUS>`, the state of
+  the current / last episode, changed from the keyboard.
+
+The cameras film it and the pipeline decodes both from the videos. The page logs and
+saves nothing: what the cameras see is the only record. Payloads, the clock definition
+and the key / state machine are specified in `docs/qr_slate_spec.md`.
+
+## Open it
+
+Offline, no server, no network: open the file directly in Chrome / Chromium (Firefox works too).
+
+    google-chrome --kiosk "file:///path/to/universal_manipulation_interface/tools/slate/slate.html?station=S4&tasks=pour%20water,fold%20towel"
+
+or open the URL normally and press `F` for full screen. Then:
+
+- disable screen sleep / screensaver / auto-lock for the session (the page also asks for a
+  screen wake lock where the browser supports it, but do not rely on it);
+- brightness: high enough that the white is clearly white in the camera image, not so high
+  that the QR blooms; turn off auto-brightness / night light / "true tone";
+- close other heavy programs: a warning appears top left when frames are dropped
+  (a refresh interval > 1.5x the median); one at load or after switching windows is harmless;
+- click into the page once so that it has keyboard focus (and so audio is allowed).
+
+Reloading the page starts a new slate session (new SID, new clock origin). That is fine
+between episodes; while REC the browser asks before reloading.
+
+## URL parameters
+
+| parameter | default | meaning |
+|-----------|---------|---------|
+| `station` | `S1` | station id, `[0-9A-Z]{1,8}` (lowercase is uppercased). Invalid -> the page shows an error instead of QRs. |
+| `k` | auto | screen refreshes per clock code. Default: chosen from the measured refresh rate and `fps` (see [Screen](#screen)); an explicit `k` overrides it (a warning still shows when it is a poor choice). |
+| `fps` | `60000/1001` | camera frame rate the automatic K is chosen for: a number or a fraction `a/b` (GoPro "60 fps" = 59.94) |
+| `tasks` | none | comma-separated task names; task ids are 1..n in that order (0 = none). A single number `n` gives n unnamed tasks. Without it the task is always 0. |
+| `module` | fit | QR module size in CSS px (default: as large as fits the screen) |
+
+## Keys
+
+| key | when | effect |
+|-----|------|--------|
+| Space | IDLE / DONE / DISCARD | start episode N+1 (REC), TS = now, task = the selected task |
+| Space | REC | end the episode (DONE), TE = now |
+| Esc | REC | cancel the running episode (DISCARD), TE = now |
+| D | DONE | discard the last episode (DISCARD, same N / TS / TE) |
+| Left / Right, 0-9 | not REC | select the task for the next episode (digits: tasks 0-9 directly; more than 9 tasks: arrows) |
+| F | any | toggle full screen |
+
+Every accepted key beeps (higher tone for start, lower for discard). Space / Esc / D
+within 0.5 s of the previous accepted Space / Esc / D, and key auto-repeat, are ignored
+(a small "ignored: ..." note appears top right). Frame colour and banner show the state:
+gray IDLE, green REC, blue DONE, red DISCARD, with episode number, task and the elapsed /
+episode time.
+
+## Screen
+
+The clock code changes only at screen refreshes. A camera frame decodes the code shown
+for most of its exposure, so a single frame only says "the change happened within this
+frame"; the clock line gets sub-ms only once the code changes have fallen on every part
+of the camera frame (the fit then interpolates between them). Each code shifts the
+change's phase within the camera frame by `K / refresh mod 1 / fps`. On a 60 Hz screen
+against 59.94 fps cameras that is 0.05 ms per code, so a full sweep of the 16.7 ms frame
+takes ~16 s, and a camera that glances at the clock for 2-3 s is off by up to ~7 ms; on a
+59.94 Hz screen the phase never moves.
+
+The page measures the refresh rate at startup (rAF timestamps over 1.5 s, then every
+second) and, without `k` in the URL, picks K once per page load: among the K whose code
+period is 2.0-3.6 camera frames (`fps`), the one whose code-change phases cover every 1 ms
+of the camera frame fastest (within 0.3 s of the fastest: the period closest to 3 camera
+frames). The first 1.5 s use K = 3. The bottom info line shows
+`clock K=7 (auto), 20.6 codes/s @ 144 Hz`; a warning appears bottom left when the time to
+cover the camera frame is > 5 s (e.g. `60 Hz screen: sync needs ~15 s of clock in view per
+camera; use a 144 Hz screen`), when an explicit `k` gives < 2 camera frames per code, or
+when the refresh rate later differs by > 5 % from the one K was chosen for (reload).
+The payload does not carry K; the decoder estimates the code period from the decoded taus.
+
+Automatic K against 59.94 fps cameras (`time to sub-ms`: clock in view until the code
+changes have hit every 1 ms of the camera frame; synthetic 2-3 s glances at 144 Hz / K 7
+give a to < ~1 ms, at 60 Hz / K 3 up to ~7 ms):
+
+| screen refresh (Hz) | K | codes/s | code period (ms) | camera frames / code | time to sub-ms |
+|---|---|---|---|---|---|
+| **144** | **7** | 20.6 | 48.6 | 2.91 | ~1.1 s |
+| **165** | **7** | 23.6 | 42.4 | 2.54 | ~0.9 s |
+| 75 (budget) | 4 | 18.8 | 53.3 | 3.20 | ~2.6 s |
+| 100 | 6 | 16.7 | 60.0 | 3.60 | ~2.6 s |
+| 240 | 13 | 18.5 | 54.2 | 3.25 | ~2.8 s |
+| 90 | 5 | 18.0 | 55.6 | 3.33 | ~4.3 s |
+| 120 (avoid) | 7 | 17.1 | 58.3 | 3.50 | ~6.8 s |
+| 60 (avoid) | 3 | 20.0 | 50.0 | 3.00 | ~15 s |
+| 59.94 (avoid) | 3 | 20.0 | 50.1 | 3.00 | never |
+
+(Other K on the same screen can be much worse: 144 Hz K 6 ~7 s, 100 Hz K 5 ~15 s. 120 /
+240 Hz are near multiples of 59.94 and sweep slowly with every K.) The times are for the
+nominal rate; the measured rate (e.g. 143.98 Hz) is what the page uses.
+
+Recommended: a **144 Hz** monitor (165 Hz is as good; 75 Hz is a budget option).
+
+- Set the OS display mode to 144 Hz explicitly (monitors often come up at 60 Hz); check
+  the Hz shown on the page.
+- Disable variable refresh rate (G-Sync / FreeSync / Adaptive Sync / VRR) in the OS, the
+  GPU driver and the monitor menu: the clock assumes a fixed refresh.
+- Avoid PWM backlight flicker (dark bands across the QR in the camera image): a monitor
+  with DC dimming / flicker-free or a high PWM frequency, or brightness at 100 %.
+- Matte (anti-glare) screen.
+- The page measures what the browser actually delivers: run it full screen on that
+  monitor (with several monitors, the one it is shown on).
+
+## Placement
+
+- Both QRs must be in view of the **head camera** at the moments that matter; wrist
+  cameras seeing it as well helps (each video gets its own clock line).
+- Put the screen where it can be filmed fairly square-on and large: each module should be
+  at least ~3 px in the camera image (more for motion blur); avoid glare on the screen.
+- Glance at the screen (with the head camera) after each keypress: once after START, once
+  after END, before the next START. The separator keeps showing the last state, so any
+  glance between the END of episode N and the START of N+1 recovers episode N completely.
+- Point the cameras at the clock QR now and then for a few seconds during long sessions,
+  so each video has clock readings (fit of the clock rate needs >= 60 s of span).
+
+## Files
+
+- `slate.html`: the page (canvas rendering, rAF clock loop, layout, keys, beep)
+- `slate_logic.js`: payload encoding, SID, URL parameters, key / state machine, refresh
+  rate estimate and automatic K (browser + Node)
+- `qrcode.js`: vendored QR encoder, qrcode-generator 2.0.4 by Kazuhiko Arase (MIT)
+- `test_slate_logic.js`: `node tools/slate/test_slate_logic.js`

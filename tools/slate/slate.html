@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>QR slate</title>
+<!-- Station QR slate: clock QR (left) + separator QR (right). Contract:
+     docs/qr_slate_spec.md. Offline: open from file://, no network.
+     URL: slate.html?station=S4&tasks=pour,fold,stack[&k=7][&fps=60000/1001][&module=20]
+     k: refreshes per clock code; default: chosen from the measured refresh rate
+     and the camera fps (SlateLogic.chooseK) -->
+<style>
+  html, body { margin: 0; height: 100%; background: #101010; color: #eee; overflow: hidden;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; cursor: none; }
+  #root { height: 100%; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; }
+  #stage { display: flex; flex-direction: row; align-items: center; justify-content: center; }
+  .qrbox { border-style: solid; border-color: #2a2a2a; line-height: 0; background: #fff; }
+  canvas { display: block; image-rendering: pixelated; image-rendering: crisp-edges; }
+  #sepbox { border-color: #888; }
+  #banner { box-sizing: border-box; display: flex; align-items: center; justify-content: center;
+    white-space: nowrap; margin-top: 1vh; padding: 0 2vw; border-radius: 0.6vh; }
+  #status { font-weight: 800; letter-spacing: 0.05em; }
+  #epinfo, #taskinfo, #elapsed { font-weight: 600; }
+  #elapsed { font-variant-numeric: tabular-nums; }
+  #info { color: #aaa; white-space: nowrap; margin-top: 0.5vh; overflow: hidden; }
+  #info b { color: #ddd; font-weight: 600; }
+  #warn { position: fixed; top: 0.6vh; left: 0.6vw; color: #ffb347; font-weight: 600;
+    font-size: 1.6vh; display: none; }
+  #syncwarn { position: fixed; bottom: 0.6vh; left: 0.6vw; right: 0.6vw; color: #ffb347;
+    font-size: 1.6vh; display: none; white-space: nowrap; overflow: hidden; }
+  #msg { position: fixed; top: 0.6vh; right: 0.6vw; color: #ff8080; font-size: 1.6vh; }
+  #error { display: none; color: #ff6b6b; font-size: 3vh; padding: 4vh; white-space: pre-wrap; }
+  .IDLE { background: #555; } .REC { background: #1e9e3a; }
+  .DONE { background: #1f5fc4; } .DISCARD { background: #c42121; }
+</style>
+</head>
+<body>
+<div id="root">
+  <div id="stage">
+    <div class="qrbox" id="clockbox"><canvas id="clock"></canvas></div>
+    <div id="gap"></div>
+    <div class="qrbox" id="sepbox"><canvas id="sep"></canvas></div>
+  </div>
+  <div id="banner" class="IDLE">
+    <span id="status">IDLE</span><span id="epinfo"></span><span id="taskinfo"></span><span id="elapsed"></span>
+  </div>
+  <div id="info"></div>
+  <div id="error"></div>
+</div>
+<div id="warn"></div>
+<div id="syncwarn"></div>
+<div id="msg"></div>
+<script src="qrcode.js"></script>
+<script src="slate_logic.js"></script>
+<script>
+(function () {
+  'use strict';
+  var L = window.SlateLogic;
+  var STATUS_COLOR = { IDLE: '#888888', REC: '#1e9e3a', DONE: '#1f5fc4', DISCARD: '#c42121' };
+  var QUIET = 4;          // quiet zone, modules (each side of each QR)
+  var EXTRA_GAP = 2;      // modules between the two boxes, on top of the 2 x 4 quiet zones
+  var EC = 'M';
+
+  var params = L.parseParams(location.search);
+  var $ = function (id) { return document.getElementById(id); };
+  if (params.errors.length) {
+    // Refuse to run with a bad station / k: a wrong STATION in the video is worse than no slate.
+    $('stage').style.display = 'none'; $('banner').style.display = 'none';
+    $('error').style.display = 'block';
+    $('error').textContent = 'QR slate: bad URL parameters\n\n' + params.errors.join('\n') +
+      '\n\nexample: slate.html?station=S4&tasks=pour,fold,stack';
+    return;
+  }
+
+  var SID = L.makeSid();              // one page load = one slate session
+  var STATION = params.station;
+  // K: refreshes per clock code. Explicit ?k= is used as is; otherwise K = 3
+  // while the refresh rate is measured (MEASURE_MS), then chooseK once for this
+  // page load (the payload does not carry K; the decoder estimates the period).
+  var K = params.k || 3;
+  var MEASURE_MS = 1500;              // refresh measurement window before K is chosen
+  var syncInfo = null;                // chooseK / describeK result, once measured
+  var TASKS = params.tasks;           // task id i+1 -> TASKS[i]
+  var state = L.createState(TASKS.length);
+
+  // ---- QR encoding ----------------------------------------------------------
+  // One fixed QR version for both codes (same module count -> same size, no
+  // layout jumps), the smallest that fits the longest payloads of this session.
+  function makeQr(text, typeNumber) {
+    var qr = qrcode(typeNumber, EC);
+    qr.addData(text, 'Alphanumeric');
+    qr.make();
+    return qr;
+  }
+  function versionFor(text) { return (makeQr(text, 0).getModuleCount() - 17) / 4; }
+  var worstClock = L.encodeClock(SID, STATION, 999999999.9, 9999999999999);     // T: 10 digits (11 days)
+  var worstSep = L.encodeSeparator(SID, STATION, 99999, Math.max(9, TASKS.length),
+    999999999.9, 999999999.9, 'DISCARD');
+  var VERSION = Math.max(versionFor(worstClock), versionFor(worstSep));
+  function encode(text) {
+    try { return makeQr(text, VERSION); }
+    catch (e) { return makeQr(text, 0); }  // longer than planned: let the version grow
+  }
+
+  var clockCanvas = $('clock'), sepCanvas = $('sep');
+  var modulePx = 1;                   // device pixels per module (integer)
+  var clockQr = null, sepQr = null;
+
+  function drawQr(canvas, qr) {
+    var n = qr.getModuleCount(), m = modulePx, size = (n + 2 * QUIET) * m;
+    var dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== size) {
+      canvas.width = size; canvas.height = size;
+    }
+    canvas.style.width = (size / dpr) + 'px'; canvas.style.height = (size / dpr) + 'px';
+    var ctx = canvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = '#000000';
+    for (var r = 0; r < n; r++) {
+      for (var c = 0; c < n; c++) {
+        if (qr.isDark(r, c)) ctx.fillRect((c + QUIET) * m, (r + QUIET) * m, m, m);
+      }
+    }
+  }
+
+  // ---- layout ---------------------------------------------------------------
+  var borderCss = 8;
+  function layout() {
+    var dpr = window.devicePixelRatio || 1;
+    var W = window.innerWidth, H = window.innerHeight;
+    var n = 4 * VERSION + 17 + 2 * QUIET;                 // modules per QR incl. quiet zone
+    if (clockQr) n = Math.max(n, clockQr.getModuleCount() + 2 * QUIET);
+    if (sepQr) n = Math.max(n, sepQr.getModuleCount() + 2 * QUIET);
+    borderCss = Math.max(6, Math.round(Math.min(H, W / 2) * 0.022));
+    var bannerCss = Math.max(70, Math.round(H * 0.11));
+    var infoCss = Math.max(16, Math.round(H * 0.028));
+    var availH = H - bannerCss - infoCss * 1.6 - 2 * borderCss - H * 0.04;
+    var availW = W * 0.98 - 4 * borderCss;
+    var m;
+    if (params.module) m = Math.max(1, Math.round(params.module * dpr));
+    else m = Math.max(1, Math.floor(Math.min(availH * dpr / n, availW * dpr / (2 * n + EXTRA_GAP))));
+    modulePx = m;
+    $('gap').style.width = (EXTRA_GAP * m / dpr) + 'px';
+    ['clockbox', 'sepbox'].forEach(function (id) { $(id).style.borderWidth = borderCss + 'px'; });
+    var b = $('banner');
+    b.style.height = bannerCss + 'px';
+    b.style.width = Math.min(W * 0.98, (2 * n + EXTRA_GAP) * m / dpr + 4 * borderCss) + 'px';
+    bannerFs = Math.round(bannerCss * 0.62);
+    infoFs = infoCss;
+    $('info').style.maxWidth = b.style.width;
+    fitText();
+    if (clockQr) drawQr(clockCanvas, clockQr);
+    if (sepQr) drawQr(sepCanvas, sepQr);
+  }
+
+  // ---- separator + banner -----------------------------------------------------
+  var sepPayload = null, clockPayload = null;
+  function taskLabel(id) {
+    if (!id) return 'no task';
+    var name = TASKS[id - 1];
+    return 'task ' + id + (name ? ': ' + name : '');
+  }
+  function renderSeparator() {
+    var p = L.separatorPayload(SID, STATION, state);
+    if (p !== sepPayload) {
+      sepPayload = p;
+      var prevN = sepQr ? sepQr.getModuleCount() : 0;
+      sepQr = encode(p);
+      if (sepQr.getModuleCount() !== prevN && prevN) layout(); else drawQr(sepCanvas, sepQr);
+    }
+    $('sepbox').style.borderColor = STATUS_COLOR[state.status];
+    $('banner').className = state.status;
+    $('status').textContent = state.status;
+    $('epinfo').textContent = state.status === 'IDLE' ? 'no episode yet' : 'episode ' + state.episode;
+    var ti = state.status === 'IDLE' ? '' : taskLabel(state.task);
+    if (state.status !== 'REC' && TASKS.length) ti += (ti ? ' \u00b7 ' : '') + 'next: ' + taskLabel(state.selected);
+    $('taskinfo').textContent = ti;
+    renderInfo();
+    fitText();
+  }
+  // shrink the banner / info text until it fits its line (long task names, 4:3 screens)
+  var bannerFs = 40, infoFs = 16;
+  function fitText() {
+    var b = $('banner'), info = $('info');
+    var maxW = b.clientWidth * 0.97;
+    var scale = 1;
+    for (var i = 0; i < 30; i++) {
+      var fs = Math.round(bannerFs * scale);
+      $('status').style.fontSize = fs + 'px';
+      ['epinfo', 'taskinfo', 'elapsed'].forEach(function (id) { $(id).style.fontSize = Math.round(fs * 0.62) + 'px'; });
+      b.style.gap = Math.round(fs * 0.45) + 'px';
+      var w = 0;
+      ['status', 'epinfo', 'taskinfo', 'elapsed'].forEach(function (id) { w += $(id).offsetWidth; });
+      w += 3 * Math.round(fs * 0.45) + fs * 0.62 * 1.5;   // gaps + room for a longer elapsed time
+      if (w <= maxW) break;
+      scale *= 0.92;
+    }
+    scale = 1;
+    for (var j = 0; j < 30; j++) {
+      info.style.fontSize = Math.round(infoFs * scale) + 'px';
+      if (info.scrollWidth <= b.clientWidth) break;
+      scale *= 0.92;
+    }
+  }
+  function fmtDur(ms) {
+    var s = Math.max(0, ms) / 1000, mm = Math.floor(s / 60), ss = s - 60 * mm;
+    return mm + ':' + (ss < 10 ? '0' : '') + ss.toFixed(1);
+  }
+  var lastElapsed = '';
+  function renderElapsed(now) {
+    var txt = '';
+    if (state.status === 'REC') txt = fmtDur(now - state.ts);
+    else if (state.status === 'DONE' || state.status === 'DISCARD') txt = fmtDur(state.te - state.ts);
+    if (txt !== lastElapsed) { lastElapsed = txt; $('elapsed').textContent = txt; }
+  }
+  var hz = '';                        // measured refresh, text
+  function renderInfo() {
+    var keys = state.status === 'REC' ? 'Space end &middot; Esc discard'
+      : 'Space start' + (state.status === 'DONE' ? ' &middot; D discard last' : '') +
+        (TASKS.length ? ' &middot; &larr;/&rarr;/0-' + Math.min(9, TASKS.length) + ' task' : '');
+    $('info').innerHTML = 'station <b>' + STATION + '</b> &middot; session <b>' + SID + '</b> &middot; ' +
+      (syncInfo ? 'clock K=' + K + (params.k ? '' : ' (auto)') + ', ' + syncInfo.codesPerSec.toFixed(1) +
+        ' codes/s' : 'clock K=' + K + ', measuring refresh') + (hz ? ' @ ' + hz : '') + ' &middot; ' + keys;
+  }
+
+  // ---- clock: rAF loop ------------------------------------------------------
+  // tau = the rAF timestamp (DOMHighResTimeStamp, ms since page load) of the frame
+  // in which a new clock code is drawn; a new code every K frames.
+  var frameNo = 0, sinceCode = 0, lastTs = null, intervals = [], drops = [], stamps = [], lastHzUpdate = -Infinity;
+  var firstTs = null, measuredHz = NaN;
+  function fmtHz(h) { return h.toFixed(Math.abs(h - Math.round(h)) < 0.03 ? 0 : 2) + ' Hz'; }
+  function renderSyncWarn() {
+    var text = syncInfo ? L.syncWarning(syncInfo) : '';
+    if (syncInfo && Math.abs(measuredHz - syncInfo.refreshHz) > 0.05 * syncInfo.refreshHz) {
+      text = 'refresh changed to ' + fmtHz(measuredHz) + ' (K chosen for ' + fmtHz(syncInfo.refreshHz) +
+        '): reload the page' + (text ? ' \u00b7 ' + text : '');
+    }
+    var w = $('syncwarn');
+    if (w.textContent !== text) w.textContent = text;
+    w.style.display = text ? 'block' : 'none';
+  }
+  function frame(ts) {
+    if (firstTs === null) firstTs = ts;
+    if (lastTs !== null) {
+      var dt = ts - lastTs;
+      intervals.push(dt);
+      if (intervals.length > 240) intervals.shift();
+      var med = L.median(intervals);
+      if (intervals.length >= 30 && dt > 1.5 * med) drops.push(ts);
+    }
+    lastTs = ts;
+    // refresh rate over the last ~2 s (rolling, so a hidden tab's gap drops out)
+    stamps.push(ts);
+    while (stamps.length && stamps[0] < ts - 2000) stamps.shift();
+    if (ts - lastHzUpdate >= 1000 || (!syncInfo && ts - firstTs >= MEASURE_MS)) {
+      var est = L.estimateRefreshHz(stamps);
+      if (isFinite(est)) {
+        lastHzUpdate = ts;
+        measuredHz = est;
+        var chosen = !syncInfo && ts - firstTs >= MEASURE_MS;
+        if (chosen) {
+          syncInfo = params.k ? L.describeK(est, params.k, params.fps) : L.chooseK(est, params.fps);
+          K = syncInfo.k;
+        }
+        var h = fmtHz(est);
+        if (h !== hz || chosen) { hz = h; renderInfo(); fitText(); }
+        renderSyncWarn();
+      }
+    }
+    while (drops.length && drops[0] < ts - 10000) drops.shift();
+    var w = $('warn');
+    if (drops.length) {
+      w.style.display = 'block';
+      w.textContent = 'frames dropped: ' + drops.length + ' in the last 10 s';
+    } else if (w.style.display !== 'none') w.style.display = 'none';
+
+    if (sinceCode === 0) {
+      var p = L.encodeClock(SID, STATION, ts, Date.now());
+      if (p !== clockPayload) {
+        clockPayload = p;
+        var prevN = clockQr ? clockQr.getModuleCount() : 0;
+        clockQr = encode(p);
+        if (prevN && clockQr.getModuleCount() !== prevN) layout(); else drawQr(clockCanvas, clockQr);
+      }
+    }
+    renderElapsed(performance.now());
+    frameNo++;
+    sinceCode = (sinceCode + 1) % K;
+    requestAnimationFrame(frame);
+  }
+
+  // ---- keys -------------------------------------------------------------------
+  var audio = null;
+  function beep(freq, ms) {
+    try {
+      if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+      if (audio.state === 'suspended') audio.resume();
+      var o = audio.createOscillator(), g = audio.createGain(), t0 = audio.currentTime;
+      o.frequency.value = freq; o.type = 'sine';
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(0.4, t0 + 0.005);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + ms / 1000);
+      o.connect(g); g.connect(audio.destination);
+      o.start(t0); o.stop(t0 + ms / 1000 + 0.02);
+    } catch (e) { /* no audio: the screen still shows the state */ }
+  }
+  var msgTimer = null;
+  function flash(text) {
+    $('msg').textContent = text;
+    clearTimeout(msgTimer);
+    msgTimer = setTimeout(function () { $('msg').textContent = ''; }, 1500);
+  }
+  window.addEventListener('keydown', function (ev) {
+    // TS / TE are performance.now() at the key event: the same clock (and origin)
+    // as the rAF timestamps used for tau, so they are directly comparable.
+    var t = performance.now();
+    if (!audio) beep(1, 1);           // create the AudioContext inside the first gesture
+    if ((ev.key === 'f' || ev.key === 'F') && !ev.repeat) {
+      if (document.fullscreenElement) document.exitFullscreen();
+      else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen();
+      return;
+    }
+    var r = L.handleKey(state, ev, t);
+    if (r.action !== null) ev.preventDefault();
+    if (!r.accepted) {
+      if (r.action !== null && r.reason !== 'auto-repeat') flash('ignored: ' + r.reason);
+      return;
+    }
+    state = r.state;
+    var tone = { space: state.status === 'REC' ? 1320 : 880, esc: 330, discard: 330 }[r.action] || 1760;
+    beep(tone, r.action.indexOf('digit') === 0 || r.action === 'left' || r.action === 'right' ? 40 : 90);
+    renderSeparator();
+    renderElapsed(t);
+  });
+  window.addEventListener('beforeunload', function (ev) {
+    if (state.status === 'REC') { ev.preventDefault(); ev.returnValue = ''; }
+  });
+
+  // keep the screen on where supported (file:// counts as a secure context in Chrome)
+  function wakeLock() {
+    if (navigator.wakeLock && navigator.wakeLock.request) {
+      navigator.wakeLock.request('screen').catch(function () {});
+    }
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') wakeLock();
+  });
+  wakeLock();
+
+  window.addEventListener('resize', layout);
+  // inspection hook (read-only; used by headless checks)
+  window.__slate = {
+    sid: SID, station: STATION, version: VERSION, fps: params.fps,
+    get k() { return K; },
+    get syncInfo() { return syncInfo; },
+    get measuredHz() { return measuredHz; },
+    get syncWarning() { return $('syncwarn').style.display === 'none' ? '' : $('syncwarn').textContent; },
+    get state() { return state; },
+    get clockPayload() { return clockPayload; },
+    get sepPayload() { return sepPayload; },
+    get modulePx() { return modulePx; },
+  };
+
+  layout();
+  renderSeparator();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

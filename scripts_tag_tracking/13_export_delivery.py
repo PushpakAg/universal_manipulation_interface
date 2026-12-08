@@ -67,7 +67,7 @@ from umi.tag_tracking.delivery import episode_frames, gripper_streams
 from umi.tag_tracking.delivery_config import load_delivery_config, session_declarations, TASK_FAMILIES
 from umi.tag_tracking.annotation import find_annotation, delivery_annotation
 from umi.tag_tracking.imu import load_imu, load_cam_imu_calibration, wrist_imu_time_offset
-from umi.tag_tracking.session import get_session_videos
+from umi.tag_tracking.session import get_session_videos, load_sync_offsets, sync_method
 from umi.tag_tracking.wrist_sync import wrist_corrections, head_readout
 
 CONTAINER = 'mcap'
@@ -263,7 +263,7 @@ def main(input, config, delivery, output, episodes, num_workers, no_annotations)
     tcps_in_camera = [tuple(float(v) for v in np.round(np.array(x['T_wrist_tcp'])[:3, 3], 6)) for x in tcps]
     sync_path = session.joinpath('tag_tracking', 'wrist_sync.json')
     sync = json.load(sync_path.open('r')) if sync_path.is_file() else None
-    offsets = json.load(session.joinpath('audio_sync_offsets.json').open('r'))['videos']
+    offsets = load_sync_offsets(session)  # sync_offsets.json (slate) or audio_sync_offsets.json
     videos = get_session_videos(session)
     by_name = {v['name']: v for v in videos}
     with av.open(str(demos_dir.joinpath(plan[indices[0]]['cameras'][0]['video_path']))) as container:
@@ -307,8 +307,8 @@ def main(input, config, delivery, output, episodes, num_workers, no_annotations)
             serial = info['QuickTime:CameraSerialNumber']
             role = f"{SIDES[c]}_wrist" if c < n_grippers else 'head'
             records.append(camera_record(role, serial, info, video_fps, config['cameras'][serial]))
-        sync_record = {'method': mcap.SYNC_METHOD if any(c.get('clock_correction_ms') for c in e['cameras'][:n_grippers])
-            else 'audio cross-correlation'}
+        sync_record = {'method': sync_method(session,
+            any(c.get('clock_correction_ms') for c in e['cameras'][:n_grippers]))}
         for c, camera in enumerate(e['cameras'][:n_grippers]):
             line = (h['fits'].get(pathlib.Path(camera['video_path']).parent.name) or dict()).get('line')
             if line is not None:
