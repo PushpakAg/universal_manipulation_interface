@@ -44,6 +44,7 @@ import concurrent.futures
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 from fractions import Fraction
 import click
@@ -120,6 +121,8 @@ def exact_start(in_path: str, out_path: str, swap: bool = False) -> str:
         messages, metadata = swap_left_right(messages, channels, metadata)
     recording = metadata.get('recording', {})
     already_exact = recording.get('video_start') == 'exact'
+    assert not (swap and already_exact), \
+        f"{in_path}: already exact start and listed for the left / right swap: possibly swapped before, not swapped again"
 
     topic_id = {c.topic: i for i, c in channels.items()}
     gripper = topic_id.get('robot0/gripper/state')
@@ -259,6 +262,13 @@ def check(messages: list, channels: dict, steps: np.ndarray, starts, out_path: s
     return problems
 
 
+def listed(path: str) -> list:
+    """
+    The .mcap URIs / paths in a CSV or text file (any column), in order.
+    """
+    return re.findall(r'[^\s,"]+\.mcap\b', open(os.path.expanduser(path)).read())
+
+
 def s3_size(url: str):
     bucket, _, key = url[len('s3://'):].partition('/')
     out = subprocess.run(['aws', 's3api', 'head-object', '--bucket', bucket, '--key', key, '--query', 'ContentLength'],
@@ -266,11 +276,14 @@ def s3_size(url: str):
     return int(out.stdout) if out.returncode == 0 else None
 
 
-def process(path: str, task: str, output: str, workdir: pathlib.Path, overwrite: bool, swap: bool = False) -> str:
+def process(path: str, task: str, output: str, workdir: pathlib.Path, overwrite: bool, swap: bool = False,
+        in_place: bool = False) -> str:
     name = os.path.basename(path)
     rel = '/'.join(p for p in (task or '').split('/') if p and p != '.')
-    target = '/'.join(x for x in (output.rstrip('/'), rel, name) if x)
-    if not overwrite and (s3_size(target) is not None if target.startswith('s3://') else os.path.isfile(target)):
+    target = path if in_place else '/'.join(x for x in (output.rstrip('/'), rel, name) if x)
+    if in_place:
+        rel = os.path.dirname(path)
+    elif not overwrite and (s3_size(target) is not None if target.startswith('s3://') else os.path.isfile(target)):
         return f"{rel}/{name}: in the output, skipped"
     stem = (rel.replace('/', '_') + '_' if rel else '') + name
     local_in, local_out = path, target
@@ -278,7 +291,7 @@ def process(path: str, task: str, output: str, workdir: pathlib.Path, overwrite:
     if path.startswith('s3://'):
         local_in = str(workdir.joinpath(f".{stem}.in"))
         temporary.append(local_in)
-    if target.startswith('s3://'):
+    if target.startswith('s3://') or in_place:
         local_out = str(workdir.joinpath(f".{stem}.exact"))
         temporary.append(local_out)
     temporary.append(local_out + '.part')
@@ -291,6 +304,9 @@ def process(path: str, task: str, output: str, workdir: pathlib.Path, overwrite:
         if target.startswith('s3://'):
             subprocess.run(['aws', 's3', 'cp', local_out, target, '--only-show-errors'], check=True)
             assert s3_size(target) == os.path.getsize(local_out), f"{target}: uploaded size differs"
+        elif in_place:
+            shutil.copyfile(local_out, target + '.part')
+            os.replace(target + '.part', target)
         return f"{rel}/{name}: {done}"
     finally:
         for p in temporary:
@@ -300,19 +316,28 @@ def process(path: str, task: str, output: str, workdir: pathlib.Path, overwrite:
 
 # %%
 @click.command()
-@click.argument('source')
-@click.option('-o', '--output', required=True, help='Local folder or s3:// prefix; task folders of the input below it')
+@click.argument('source', required=False)
+@click.option('--list', 'list_file', default=None, help='CSV / text file with the .mcap URIs or paths (any column), '
+    'instead of SOURCE (e.g. a sheet of episodes)')
+@click.option('-o', '--output', default=None, help='Local folder or s3:// prefix; task folders of the input below it')
+@click.option('--in_place', is_flag=True, default=False, help='Replace each input with its output (after the check); '
+    'done files are listed in <workdir>/done.txt and skipped on the next run (keep -w)')
 @click.option('-w', '--workdir', default=None, help='Local folder for downloads and uploads (needed with S3)')
 @click.option('-j', '--jobs', type=int, default=2, help='MCAP files at a time (each holds one MCAP in memory)')
 @click.option('--overwrite', is_flag=True, default=False, help='Redo files already in the output')
 @click.option('--swap_list', default=None, help='CSV / text file with the .mcap URIs or paths (any column) recorded with '
     'the grippers in the other hands: robot0 / robot1 exchanged in those (see swap_left_right)')
-def main(source, output, workdir, jobs, overwrite, swap_list):
+def main(source, list_file, output, in_place, workdir, jobs, overwrite, swap_list):
     from report_episodes import list_mcaps
     from describe_mcaps import read_paths_csv
-    if not output.startswith('s3://'):
+    assert bool(source) != bool(list_file), "give SOURCE or --list"
+    assert bool(output) != in_place, "give -o or --in_place"
+    assert workdir or not in_place, "--in_place: give -w (done files are listed there)"
+    if output and not output.startswith('s3://'):
         output = str(pathlib.Path(os.path.expanduser(output)).absolute())
-    if source.endswith('.csv'):
+    if list_file:
+        files = [(p, None, '.') for p in dict.fromkeys(listed(list_file))]
+    elif source.endswith('.csv'):
         files = read_paths_csv(source)
     elif source.endswith('.mcap') and not source.startswith('s3://'):
         files = [(os.path.abspath(os.path.expanduser(source)), os.path.getsize(os.path.expanduser(source)), '.')]
@@ -321,30 +346,36 @@ def main(source, output, workdir, jobs, overwrite, swap_list):
     else:
         files = list_mcaps(source)
     assert files, f"no MCAP files in {source}"
-    needs_workdir = output.startswith('s3://') or any(p.startswith('s3://') for p, _, _ in files)
+    needs_workdir = (output or '').startswith('s3://') or any(p.startswith('s3://') for p, _, _ in files)
     assert workdir or not needs_workdir, "S3 input or output: give a local --workdir"
     workdir = pathlib.Path(os.path.expanduser(workdir or output)).absolute()
     workdir.mkdir(parents=True, exist_ok=True)
-    swap = set()
-    if swap_list:
-        swap = set(re.findall(r'\S+?\.mcap\b', open(os.path.expanduser(swap_list)).read().replace(',', ' ')))
-        assert swap, f"no .mcap paths in {swap_list}"
+    swap = set(listed(swap_list)) if swap_list else set()
+    done_list = workdir.joinpath('done.txt')
+    done = set(done_list.read_text().split()) if in_place and done_list.exists() else set()
+    n_done = sum(path in done for path, _, _ in files)
+    files = [f for f in files if f[0] not in done]
     n_swap = sum(path in swap for path, _, _ in files)
-    print(f"{len(files)} MCAP files -> {output}" + (f", {n_swap} with left / right swapped ({swap_list})" if swap_list else ''),
-        flush=True)
+    print(f"{len(files)} MCAP files -> {'in place' if in_place else output}" +
+        (f", {n_swap} with left / right swapped ({swap_list})" if swap_list else '') +
+        (f"; {n_done} done before ({done_list}), skipped" if n_done else ''), flush=True)
 
     failed = 0
     with concurrent.futures.ProcessPoolExecutor(jobs) as pool:
-        futures = {pool.submit(process, path, task, output, workdir, overwrite, path in swap): (path, task)
+        futures = {pool.submit(process, path, task, output, workdir, overwrite, path in swap, in_place): (path, task)
             for path, _, task in sorted(files, key=lambda f: (f[2], f[0]))}
         for k, future in enumerate(concurrent.futures.as_completed(futures), 1):
             path, task = futures[future]
             try:
                 print(f"{k}/{len(files)} {future.result()}", flush=True)
+                if in_place:
+                    with done_list.open('a') as f:
+                        f.write(path + '\n')
             except Exception as e:
                 failed += 1
                 print(f"{k}/{len(files)} {task}/{os.path.basename(path)}: FAILED {type(e).__name__}: {e}", flush=True)
-    print(f"done: {len(files) - failed} ok, {failed} failed (rerun to retry; files in the output are skipped)")
+    print(f"done: {len(files) - failed} ok, {failed} failed (rerun to retry; " +
+        (f"done files in {done_list} are skipped)" if in_place else "files in the output are skipped)"))
 
 # %%
 if __name__ == "__main__":
