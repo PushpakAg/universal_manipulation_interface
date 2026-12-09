@@ -4,6 +4,8 @@
 # python scripts_tag_tracking/process_station.py --jobs example/tag_tracking/process_jobs_mcap_from_mp4.yaml --mcap --cleanup
 # MCAP files to <upload>/<task>/episode_NNNNNN.mcap. Configs: the ones the episode video export used where
 # known (process_jobs_mp4.yaml, the 2026-11-24 logs), else the station's config.
+# intermediate: every session file except videos and MCAP files (IMU, tag detections, tracking, sync, episodes,
+# plan, logs) to <intermediate>/<task>/, the session folder's layout (process_station.py docstring).
 # --job_range: the same file on several instances, each a part (entries numbered below, sizes = videos to download):
 #   2 instances: --job_range 1-6 (439 GB) / --job_range 7-12 (365 GB)
 #   3 instances: --job_range 1-4 (289 GB) / 5-7 (309 GB) / 8-12 (206 GB)
@@ -15,6 +17,7 @@
   workdir: ~/umi_data/mcap_jobs/station1_2026-11-22
   tasks: [task06]
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station1/2026-11-22
+  intermediate: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data_intermediate/station1/2026-11-22
 # 2: station1_2026-11-24, 8 sessions, 107 GB
 - name: station1_2026-11-24
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station1/industrial_data/2026-11-24
@@ -22,6 +25,7 @@
   workdir: ~/umi_data/mcap_jobs/station1_2026-11-24
   tasks: [task01, task02, task03, task04, task05, task06, task07, task08]
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station1/2026-11-24
+  intermediate: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data_intermediate/station1/2026-11-24
 # 3: station2_2026-11-22, 1 sessions, 22 GB
 - name: station2_2026-11-22
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station2/industrial_data_2026-11-22
@@ -29,6 +33,7 @@
   workdir: ~/umi_data/mcap_jobs/station2_2026-11-22
   tasks: [task05]
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station2/2026-11-22
+  intermediate: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data_intermediate/station2/2026-11-22
 # 4: station2_2026-11-24, 7 sessions, 154 GB
 - name: station2_2026-11-24
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station2/industrial_data/2026-11-24
@@ -36,6 +41,7 @@
   workdir: ~/umi_data/mcap_jobs/station2_2026-11-24
   tasks: [task00, task01, task02, task03, task04, task05, task06]
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station2/2026-11-24
+  intermediate: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data_intermediate/station2/2026-11-24
 # 5: station3_2026-11-21, 2 sessions, 62 GB
 - name: station3_2026-11-21
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station3/industrial_data/2026-11-21
@@ -43,6 +49,7 @@
   workdir: ~/umi_data/mcap_jobs/station3_2026-11-21
   tasks: [task02, task03]
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station3/2026-11-21
+  intermediate: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data_intermediate/station3/2026-11-21
 # 6: station3_2026-11-22, 2 sessions, 88 GB
 - name: station3_2026-11-22
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station3/industrial_data/2026-11-22
@@ -50,6 +57,7 @@
   workdir: ~/umi_data/mcap_jobs/station3_2026-11-22
   tasks: [task01, task04]
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station3/2026-11-22
+  intermediate: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data_intermediate/station3/2026-11-22
 # 7: station3_2026-11-24, 4 sessions, 159 GB
 - name: station3_2026-11-24
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station3/industrial_data/2026-11-24
@@ -57,6 +65,7 @@
   workdir: ~/umi_data/mcap_jobs/station3_2026-11-24
   tasks: [task01, task02, task03, task04]
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station3/2026-11-24
+  intermediate: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data_intermediate/station3/2026-11-24
 # 8: station4_2026-11-21, 4 sessions, 40 GB
 - name: station4_2026-11-21
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station4/industrial_data/2026-11-21
@@ -64,6 +73,7 @@
   workdir: ~/umi_data/mcap_jobs/station4_2026-11-21
   tasks: [task00, task01, task02, task03]
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station4/2026-11-21
+  intermediate: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data_intermediate/station4/2026-11-21
 # 9: station4_2026-11-22, 3 sessions, 58 GB
 - name: station4_2026-11-22
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station4/industrial_data/2026-11-22
@@ -71,6 +81,7 @@
   workdir: ~/umi_data/mcap_jobs/station4_2026-11-22
   tasks: [task01, task02, task03]
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station4/2026-11-22
+  intermediate: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data_intermediate/station4/2026-11-22
 # 10: station4_2026-11-24, 4 sessions, 78 GB
 - name: station4_2026-11-24
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station4/industrial_data/2026-11-24
@@ -78,6 +89,7 @@
   workdir: ~/umi_data/mcap_jobs/station4_2026-11-24
   tasks: [task01, task02, task03, task04]
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station4/2026-11-24
+  intermediate: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data_intermediate/station4/2026-11-24
 # 11: station5_2026-11-22, 1 sessions, 6 GB
 - name: station5_2026-11-22
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station5/industrial_data/2026-11-22
@@ -85,6 +97,7 @@
   workdir: ~/umi_data/mcap_jobs/station5_2026-11-22
   tasks: [task01]
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station5/2026-11-22
+  intermediate: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data_intermediate/station5/2026-11-22
 # 12: station5_2026-11-24, 2 sessions, 24 GB
 - name: station5_2026-11-24
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station5/industrial_data/2026-11-24
@@ -92,3 +105,4 @@
   workdir: ~/umi_data/mcap_jobs/station5_2026-11-24
   tasks: [task01, task02]
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station5/2026-11-24
+  intermediate: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data_intermediate/station5/2026-11-24

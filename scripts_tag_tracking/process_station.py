@@ -23,6 +23,19 @@ widths, plan with --ignore_poses) and 15_export_episode_videos.py to <mp4>/<stat
 the local videos are deleted once the export has run (the originals stay in the S3 session).
 After each session (also a failed one) its logs/ are copied to <upload>/<session>/logs/ (or
 <mp4>/<station>/<date>/<task>/logs/), for report_yield.py.
+With --intermediate (jobs yaml: intermediate) every file of the session folder except the videos and the
+MCAP files (pairs.csv, IMU, tag detections, tracking, sync, episodes, setup, plan, logs) is copied to
+<intermediate>/<session>/, the same layout as the local session folder (also after a failed session):
+    <intermediate>/<session>/
+        raw_videos/pairs.csv
+        demos/demo_<serial>_<time>/              imu_data.json; tag_detection.pkl (wrist), tag_corners.pkl and
+                                                 tag_tracking.pkl (head)
+        demos/gripper_calibration_<serial>_<time>/  imu_data.json, tag_detection.pkl, gripper_range.json
+        demos/head_mapping_<serial>_<time>/      imu_data.json, tag_corners.pkl
+        audio_sync_offsets.json
+        tag_tracking/                            episodes.json, bodies.json, gripper_tcp.json, wrist_sync.json, ...
+        dataset_plan.pkl
+        logs/
 A session that fails does not stop the others. At the end, per session: status, the
 failed step and its log, and the yield (episodes, seconds used). The output of each
 session is also written to <session>/logs/process_station.log.
@@ -176,8 +189,12 @@ def task_path(sessions: str, name: str, date=None) -> str:
     return '/'.join(parts)
 
 
+# not copied to --intermediate: the videos (on S3 in the sessions already) and the outputs (uploaded)
+INTERMEDIATE_EXCLUDE = ['*.mp4', '*.MP4', '*.mov', '*.MOV', '*.mcap', 'mp4_work/*', 'dataset_mcap/*']
+
+
 def station_job(sessions: str, config: str, workdir, tasks, mcap: bool, upload, cleanup_after: bool, name=None,
-        mp4=None, date=None) -> dict:
+        mp4=None, date=None, intermediate=None) -> dict:
     """
     One station's run, checked before anything starts: its sessions (all, or tasks), config,
     local folder, upload prefix.
@@ -211,8 +228,9 @@ def station_job(sessions: str, config: str, workdir, tasks, mcap: bool, upload, 
     if name is None:   # station name: the folder above the sessions folder, e.g. station3/industrial_data
         parts = sessions.split('/')
         name = parts[-2] if len(parts) > 1 and parts[-1] == 'industrial_data' else parts[-1]
+    assert intermediate is None or intermediate.startswith('s3://'), f"intermediate: an s3:// prefix ({intermediate})"
     return {'name': name, 'sessions': sessions, 'config': config, 'on_s3': on_s3, 'root': root, 'names': names,
-        'upload': upload, 'mp4': mp4, 'date': date}
+        'upload': upload, 'mp4': mp4, 'date': date, 'intermediate': intermediate}
 
 
 STEPS = ['download', 'pipeline', 'plan', 'mcap', 'upload', 'export']
@@ -356,6 +374,11 @@ def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_
                 log.flush()
                 if run(['aws', 's3', 'sync', session.joinpath('logs'), logs_url, '--only-show-errors'], log)[0] != 0:
                     print(f"logs not uploaded to {logs_url}", flush=True)
+            if job.get('intermediate'):
+                url = f"{job['intermediate'].rstrip('/')}/{name}/"
+                excludes = [x for pattern in INTERMEDIATE_EXCLUDE for x in ('--exclude', pattern)]
+                if run(['aws', 's3', 'sync', session, url, *excludes, '--only-show-errors'], log)[0] != 0:
+                    print(f"intermediate files not uploaded to {url}", flush=True)
         summary.append((f"{job['name']} {name}", status, failed, plan_yield, (time.time() - t0) / 60))
     return summary
 
@@ -378,7 +401,9 @@ def select_jobs(entries: list, job_range: str) -> list:
 @click.option('-w', '--workdir', default=None, help='Local folder for the sessions (required for s3:// sessions)')
 @click.option('--tasks', default=None, help='Comma separated session names, default all')
 @click.option('--jobs', 'jobs_yaml', default=None,
-    help='Several stations, one after the other: yaml list of {sessions, config, workdir, tasks, upload, date} (instead of SESSIONS)')
+    help='Several stations, one after the other: yaml list of {sessions, config, workdir, tasks, upload, intermediate, date} (instead of SESSIONS)')
+@click.option('--intermediate', default=None,
+    help="s3:// prefix: each session's files except videos and MCAP files to <intermediate>/<session>/ (jobs yaml: per entry)")
 @click.option('--no_keep_gaps', is_flag=True, default=False, help='Drop episodes with tracking gaps (no --keep_gaps plan)')
 @click.option('--mcap', is_flag=True, default=False, help='Export the episode MCAP files')
 @click.option('--upload', default=None, help='s3:// prefix: upload each session\'s MCAP files to <upload>/<session>/')
@@ -399,7 +424,7 @@ def select_jobs(entries: list, job_range: str) -> list:
 @click.option('--job_range', default=None,
     help='With --jobs: only these entries, numbered from 1 (e.g. 1-6, 7-12, 13-, 5): one part per instance')
 @click.option('-j', '--num_workers', type=int, default=None, help='Parallel processes per step, default all cores')
-def main(sessions, config, workdir, tasks, jobs_yaml, no_keep_gaps, mcap, upload, cleanup_after, start_from,
+def main(sessions, config, workdir, tasks, jobs_yaml, intermediate, no_keep_gaps, mcap, upload, cleanup_after, start_from,
         spare_gb, batch_size, videos_only, mp4, n_mosaic, mp4_jobs, date, job_range, num_workers):
     assert bool(videos_only) == bool(mp4), "--videos_only and --mp4 go together"
     if jobs_yaml:
@@ -415,11 +440,12 @@ def main(sessions, config, workdir, tasks, jobs_yaml, no_keep_gaps, mcap, upload
                 "(a station needs its tag tracking config with setup_calibration, README step 2)"
         # every station checked before the first starts
         jobs = [station_job(e['sessions'], e['config'], e.get('workdir'), e.get('tasks'), mcap, e.get('upload'),
-            cleanup_after, e.get('name'), mp4, e.get('date')) for e in entries]
+            cleanup_after, e.get('name'), mp4, e.get('date'), e.get('intermediate') or intermediate) for e in entries]
     else:
         assert sessions and config, "SESSIONS and -c, or --jobs"
         assert not job_range, "--job_range selects entries of --jobs"
-        jobs = [station_job(sessions, config, workdir, tasks, mcap, upload, cleanup_after, mp4=mp4, date=date)]
+        jobs = [station_job(sessions, config, workdir, tasks, mcap, upload, cleanup_after, mp4=mp4, date=date,
+            intermediate=intermediate)]
     for job in jobs:
         print(f"{job['name']}: {len(job['names'])} sessions: {', '.join(job['names'])}", flush=True)
 

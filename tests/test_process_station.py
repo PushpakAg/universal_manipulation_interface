@@ -244,7 +244,42 @@ def test_select_jobs():
             assert 'job_range' in str(e), bad
 
 
+def test_intermediate_upload():
+    import pickle
+    with tempfile.TemporaryDirectory() as tmp:
+        s = make_session(pathlib.Path(tmp))
+        pickle.dump([{}] * 3, s.joinpath('dataset_plan.pkl').open('wb'))
+        syncs = list()
+
+        def fake_run(cmd, log):
+            cmd = [str(c) for c in cmd]
+            if '07_export_mcap.py' in ' '.join(cmd):
+                for k in range(3):
+                    s.joinpath('dataset_mcap', f'episode_{k:06d}.mcap').write_bytes(b'm')
+            elif cmd[:3] == ['aws', 's3', 'sync']:
+                syncs.append(cmd)
+            return 0, []
+        process_station.run = fake_run
+        process_station.s3_sizes = lambda url: {f'episode_{k:06d}.mcap': 1 for k in range(3)}
+        job = {'name': 'station1', 'sessions': tmp, 'config': 'c.yaml', 'on_s3': False, 'root': s.parent,
+            'names': ['task01'], 'upload': 's3://b/mcap/station1/2026-12-05',
+            'intermediate': 's3://b/inter/station1/2026-12-05'}
+        summary = process_station.process(job, False, True, False, None, start_from='mcap', batch_size=10)
+        assert summary[0][1] == 'ok', summary
+        inter = [c for c in syncs if c[4] == 's3://b/inter/station1/2026-12-05/task01/']
+        assert len(inter) == 1 and inter[0][3] == str(s), syncs
+        excluded = [inter[0][k + 1] for k, x in enumerate(inter[0]) if x == '--exclude']
+        assert set(excluded) >= {'*.mp4', '*.MP4', '*.mcap', 'dataset_mcap/*'}, excluded
+        assert any(c[4] == 's3://b/mcap/station1/2026-12-05/task01/logs/' for c in syncs), syncs
+        # without intermediate: no such upload
+        syncs.clear()
+        job['intermediate'] = None
+        process_station.process(job, False, True, False, None, start_from='mcap', batch_size=10)
+        assert not [c for c in syncs if '/inter/' in c[4]], syncs
+
+
 if __name__ == '__main__':
+    test_intermediate_upload()
     test_select_jobs()
     test_jobs_videos_only()
     test_videos_only()
