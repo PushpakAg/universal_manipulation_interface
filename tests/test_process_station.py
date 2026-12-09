@@ -231,7 +231,21 @@ def test_jobs_videos_only():
         assert not list(pathlib.Path(tmp).rglob('*.mp4')) and not list(pathlib.Path(tmp).rglob('*.MP4'))
 
 
+def test_select_jobs():
+    entries = [{'name': f'j{k}'} for k in range(1, 8)]
+    names = lambda r: [e['name'] for e in process_station.select_jobs(entries, r)]
+    assert names('1-3') == ['j1', 'j2', 'j3'] and names('4-7') == ['j4', 'j5', 'j6', 'j7']
+    assert names('6-') == ['j6', 'j7'] and names('5') == ['j5']
+    for bad in ['0-2', '3-9', '5-4']:
+        try:
+            process_station.select_jobs(entries, bad)
+            assert False, bad
+        except AssertionError as e:
+            assert 'job_range' in str(e), bad
+
+
 if __name__ == '__main__':
+    test_select_jobs()
     test_jobs_videos_only()
     test_videos_only()
     test_download_space_check()

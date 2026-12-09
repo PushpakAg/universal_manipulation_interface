@@ -3,91 +3,111 @@
 # Sessions from sort_station.py --build (<station>/industrial_data/<date>/<task>/raw_videos/); MCAP files to
 # <upload>/<task>/episode_NNNNNN.mcap. Configs: the setups used for these stations' 2026-11-24 days.
 # Per job: name, sessions, config, workdir (local, one per day: task names repeat across days), upload.
+# --job_range: the same file on several instances, each a part (entries numbered below), e.g.
+#   2 instances: --job_range 1-9 (station1) / --job_range 10-18 (station2)
+# 1: station1_2026-11-27
 - name: station1_2026-11-27
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station1/industrial_data/2026-11-27
   config: example/tag_tracking/tag_tracking_station1_20261121.yaml
   workdir: ~/umi_data/station1/2026-11-27
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station1/2026-11-27
+# 2: station1_2026-11-30
 - name: station1_2026-11-30
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station1/industrial_data/2026-11-30
   config: example/tag_tracking/tag_tracking_station1_20261121.yaml
   workdir: ~/umi_data/station1/2026-11-30
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station1/2026-11-30
+# 3: station1_2026-12-01
 - name: station1_2026-12-01
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station1/industrial_data/2026-12-01
   config: example/tag_tracking/tag_tracking_station1_20261121.yaml
   workdir: ~/umi_data/station1/2026-12-01
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station1/2026-12-01
+# 4: station1_2026-12-02
 - name: station1_2026-12-02
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station1/industrial_data/2026-12-02
   config: example/tag_tracking/tag_tracking_station1_20261121.yaml
   workdir: ~/umi_data/station1/2026-12-02
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station1/2026-12-02
+# 5: station1_2026-12-03
 - name: station1_2026-12-03
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station1/industrial_data/2026-12-03
   config: example/tag_tracking/tag_tracking_station1_20261121.yaml
   workdir: ~/umi_data/station1/2026-12-03
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station1/2026-12-03
+# 6: station1_2026-12-04
 - name: station1_2026-12-04
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station1/industrial_data/2026-12-04
   config: example/tag_tracking/tag_tracking_station1_20261121.yaml
   workdir: ~/umi_data/station1/2026-12-04
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station1/2026-12-04
+# 7: station1_2026-12-05
 - name: station1_2026-12-05
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station1/industrial_data/2026-12-05
   config: example/tag_tracking/tag_tracking_station1_20261121.yaml
   workdir: ~/umi_data/station1/2026-12-05
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station1/2026-12-05
+# 8: station1_2026-12-07
 - name: station1_2026-12-07
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station1/industrial_data/2026-12-07
   config: example/tag_tracking/tag_tracking_station1_20261121.yaml
   workdir: ~/umi_data/station1/2026-12-07
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station1/2026-12-07
+# 9: station1_2026-12-08
 - name: station1_2026-12-08
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station1/industrial_data/2026-12-08
   config: example/tag_tracking/tag_tracking_station1_20261121.yaml
   workdir: ~/umi_data/station1/2026-12-08
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station1/2026-12-08
+# 10: station2_2026-11-27
 - name: station2_2026-11-27
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station2/industrial_data/2026-11-27
   config: example/tag_tracking/tag_tracking_station2_20261124.yaml
   workdir: ~/umi_data/station2/2026-11-27
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station2/2026-11-27
+# 11: station2_2026-11-30
 - name: station2_2026-11-30
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station2/industrial_data/2026-11-30
   config: example/tag_tracking/tag_tracking_station2_20261124.yaml
   workdir: ~/umi_data/station2/2026-11-30
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station2/2026-11-30
+# 12: station2_2026-12-01
 - name: station2_2026-12-01
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station2/industrial_data/2026-12-01
   config: example/tag_tracking/tag_tracking_station2_20261124.yaml
   workdir: ~/umi_data/station2/2026-12-01
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station2/2026-12-01
+# 13: station2_2026-12-02
 - name: station2_2026-12-02
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station2/industrial_data/2026-12-02
   config: example/tag_tracking/tag_tracking_station2_20261124.yaml
   workdir: ~/umi_data/station2/2026-12-02
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station2/2026-12-02
+# 14: station2_2026-12-03
 - name: station2_2026-12-03
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station2/industrial_data/2026-12-03
   config: example/tag_tracking/tag_tracking_station2_20261124.yaml
   workdir: ~/umi_data/station2/2026-12-03
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station2/2026-12-03
+# 15: station2_2026-12-04
 - name: station2_2026-12-04
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station2/industrial_data/2026-12-04
   config: example/tag_tracking/tag_tracking_station2_20261124.yaml
   workdir: ~/umi_data/station2/2026-12-04
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station2/2026-12-04
+# 16: station2_2026-12-05
 - name: station2_2026-12-05
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station2/industrial_data/2026-12-05
   config: example/tag_tracking/tag_tracking_station2_20261124.yaml
   workdir: ~/umi_data/station2/2026-12-05
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station2/2026-12-05
+# 17: station2_2026-12-07
 - name: station2_2026-12-07
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station2/industrial_data/2026-12-07
   config: example/tag_tracking/tag_tracking_station2_20261124.yaml
   workdir: ~/umi_data/station2/2026-12-07
   upload: s3://prod-mono-pipeline-v2-data/umi_data/industrial_data/station2/2026-12-07
+# 18: station2_2026-12-08
 - name: station2_2026-12-08
   sessions: s3://prod-mono-pipeline-v2-data/upload_ingestion/GoPro/UMI_Collection/station2/industrial_data/2026-12-08
   config: example/tag_tracking/tag_tracking_station2_20261124.yaml

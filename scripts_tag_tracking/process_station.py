@@ -44,6 +44,8 @@ Several stations one after the other (--jobs, e.g. example/tag_tracking/process_
     - sessions: ...
 python scripts_tag_tracking/process_station.py --jobs jobs.yaml --mcap --cleanup
 All stations are checked (configs, sessions found) before the first starts; one summary at the end.
+--job_range 1-6 / 7-12 / 13- runs only those entries of the yaml (numbered from 1, as in its comments), e.g.
+one part per instance with the same file.
 Resume after a failure: --start_from pipeline / plan / mcap / upload / export (e.g. after freeing disk).
 
 python scripts_tag_tracking/process_station.py s3://my-bucket/UMI_Collection/station3/industrial_data/2026-11-22 \\
@@ -358,6 +360,17 @@ def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_
     return summary
 
 
+def select_jobs(entries: list, job_range: str) -> list:
+    """
+    The entries numbered first..last (from 1, inclusive) of a jobs yaml: '7-12', '13-' (to the end), '5'.
+    """
+    first, _, last = job_range.partition('-')
+    first = int(first)
+    last = len(entries) if job_range.endswith('-') else int(last) if last else first
+    assert 1 <= first <= last <= len(entries), f"--job_range {job_range}: the yaml has entries 1-{len(entries)}"
+    return entries[first - 1:last]
+
+
 # %%
 @click.command()
 @click.argument('sessions', required=False)
@@ -383,14 +396,19 @@ def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_
 @click.option('--mosaic', 'n_mosaic', type=int, default=0, help='With --videos_only: mosaics per task (1000: all)')
 @click.option('--mp4_jobs', type=int, default=4, help='With --videos_only: episodes exported at the same time')
 @click.option('--date', default=None, help='With --videos_only: the recording day of sessions without a date in their path')
+@click.option('--job_range', default=None,
+    help='With --jobs: only these entries, numbered from 1 (e.g. 1-6, 7-12, 13-, 5): one part per instance')
 @click.option('-j', '--num_workers', type=int, default=None, help='Parallel processes per step, default all cores')
 def main(sessions, config, workdir, tasks, jobs_yaml, no_keep_gaps, mcap, upload, cleanup_after, start_from,
-        spare_gb, batch_size, videos_only, mp4, n_mosaic, mp4_jobs, date, num_workers):
+        spare_gb, batch_size, videos_only, mp4, n_mosaic, mp4_jobs, date, job_range, num_workers):
     assert bool(videos_only) == bool(mp4), "--videos_only and --mp4 go together"
     if jobs_yaml:
         assert sessions is None and config is None, "--jobs replaces SESSIONS / -c (give them per station in the yaml)"
         entries = yaml.safe_load(open(os.path.expanduser(jobs_yaml), 'r'))
         assert isinstance(entries, list) and entries, f"{jobs_yaml}: a list of stations expected"
+        if job_range:
+            entries = select_jobs(entries, job_range)
+            print(f"--job_range {job_range}: " + ', '.join(str(e.get('name', e['sessions'])) for e in entries), flush=True)
         for k, e in enumerate(entries):
             missing = [key for key in ('sessions', 'config') if not e.get(key)]
             assert not missing, f"{jobs_yaml}, station {k + 1} ({e.get('sessions')}): {', '.join(missing)} not set " \
@@ -400,6 +418,7 @@ def main(sessions, config, workdir, tasks, jobs_yaml, no_keep_gaps, mcap, upload
             cleanup_after, e.get('name'), mp4, e.get('date')) for e in entries]
     else:
         assert sessions and config, "SESSIONS and -c, or --jobs"
+        assert not job_range, "--job_range selects entries of --jobs"
         jobs = [station_job(sessions, config, workdir, tasks, mcap, upload, cleanup_after, mp4=mp4, date=date)]
     for job in jobs:
         print(f"{job['name']}: {len(job['names'])} sessions: {', '.join(job['names'])}", flush=True)
