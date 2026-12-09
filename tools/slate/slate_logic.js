@@ -119,7 +119,8 @@
       var v = i < 0 ? '' : decodeURIComponent(kv.slice(i + 1).replace(/\+/g, ' '));
       p[k.toLowerCase()] = v;
     });
-    var out = { station: 'S1', k: null, fps: CAMERA_FPS, tasks: [], module: null, errors: [] };
+    var out = { station: 'S1', k: null, fps: CAMERA_FPS, tasks: [], module: null,
+      hold: SEPARATOR_HOLD_SEC, errors: [] };
     if (p.station !== undefined) {
       var st = p.station.trim().toUpperCase();
       if (STATION_RE.test(st)) out.station = st;
@@ -149,7 +150,21 @@
       if (m > 0 && isFinite(m)) out.module = m;
       else out.errors.push('module must be a positive number, got "' + p.module + '"');
     }
+    if (p.hold !== undefined && p.hold !== '') {
+      var h = Number(p.hold);
+      if (isFinite(h) && h >= 0) out.hold = h;
+      else out.errors.push('hold must be a number of seconds >= 0 (0 = always shown), got "' + p.hold + '"');
+    }
     return out;
+  }
+
+  // The separator QR is shown for holdSec seconds after each accepted Space / Esc / D
+  // (state.lastAccept) and blank otherwise; holdSec 0 = always shown. Hidden before
+  // the first episode. now: ms, same clock as lastAccept.
+  var SEPARATOR_HOLD_SEC = 10;
+  function separatorVisible(state, now, holdSec) {
+    if (!holdSec) return true;
+    return now - state.lastAccept < holdSec * 1000;
   }
 
   // ---------------------------------------------------------------------------
@@ -366,6 +381,7 @@
     parsePayload: parsePayload, makeSid: makeSid, parseParams: parseParams,
     createState: createState, keyAction: keyAction, handleKey: handleKey,
     separatorPayload: separatorPayload, median: median,
+    separatorVisible: separatorVisible, SEPARATOR_HOLD_SEC: SEPARATOR_HOLD_SEC,
     CAMERA_FPS: CAMERA_FPS, K_MIN_FRAMES: K_MIN_FRAMES, K_MAX_FRAMES: K_MAX_FRAMES,
     POOR_COVERAGE_SEC: POOR_COVERAGE_SEC, estimateRefreshHz: estimateRefreshHz,
     coverageTime: coverageTime, chooseK: chooseK, describeK: describeK, syncWarning: syncWarning,

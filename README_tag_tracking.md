@@ -288,6 +288,8 @@ whose clock line covers it, `task_start` / `task_end` at the start / end keypres
 `episode_id`, `task_id`, `slate_sid`. Rejected (in the log and `episodes.json`): `discard`,
 `unseen_end` (only the start seen), `no_slate_line` (no head clock line covers it), `spans_videos`;
 episodes in no head video under `unplaced`. `trim_docking` is skipped; the later steps are unchanged.
+The separator QR is shown for 10 s after each key (slate URL `hold`, `0` = always): a camera
+(head or wrist) must see it within those 10 s of each start and end keypress.
 
 Sync without audio: in slate mode the slate clock also replaces the audio sync. `decode_slate`
 writes `<session>/sync_offsets.json` (per video `offset_sec` from the timecode start, as in

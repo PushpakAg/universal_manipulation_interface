@@ -5,8 +5,8 @@ needs is read from the recorded videos; there is no log file from the screen or
 any capture device.
 
 - Left, **clock QR**: a running clock, a new code every K screen refreshes.
-- Right, **separator QR**: always shown, the state of the current / last episode,
-  changed from the keyboard.
+- Right, **separator QR**: the state of the current / last episode, changed from the
+  keyboard; shown for `hold` s (default 10) after each Space / Esc / D, blank otherwise.
 
 ## Clock
 
@@ -55,9 +55,15 @@ Separator:
     Left / Right or digits: select TASK (only while not REC; shown on screen)
 
 Keypresses within 0.5 s of the previous accepted one and key auto-repeat are ignored.
-The separator QR keeps showing the last state until the next change: any glance
-at the screen between END of episode N and START of N+1 recovers episode N
-completely; a glance during episode N gives its start.
+The separator QR shows the new state for `hold` s (URL parameter, default 10) after
+each accepted Space / Esc / D, then the box goes blank (dark, no code) until the next
+one; nothing is shown before the first episode. `hold=0`: always shown (the last
+state until the next change). TS / TE are in the payload, so when a camera sees the
+code does not matter, only that some camera sees it within those `hold` s: a camera
+that sees the END code has episode N completely, one that sees only the START code
+has its start (`unseen_end` if no video saw the END). A camera that saw DONE but not
+a later D keeps DONE in its own reading; the episode list takes the most final state
+seen in any video (DISCARD > DONE > REC).
 
 ## Clock line (per video, per SID)
 

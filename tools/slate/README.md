@@ -39,6 +39,7 @@ between episodes; while REC the browser asks before reloading.
 | `fps` | `60000/1001` | camera frame rate the automatic K is chosen for: a number or a fraction `a/b` (GoPro "60 fps" = 59.94) |
 | `tasks` | none | comma-separated task names; task ids are 1..n in that order (0 = none). A single number `n` gives n unnamed tasks. Without it the task is always 0. |
 | `module` | fit | QR module size in CSS px (default: as large as fits the screen) |
+| `hold` | `10` | seconds the separator QR is shown after each Space / Esc / D; blank otherwise (and before the first episode). `0` = always shown. |
 
 ## Keys
 
@@ -117,9 +118,12 @@ Recommended: a **144 Hz** monitor (165 Hz is as good; 75 Hz is a budget option).
   cameras seeing it as well helps (each video gets its own clock line).
 - Put the screen where it can be filmed fairly square-on and large: each module should be
   at least ~3 px in the camera image (more for motion blur); avoid glare on the screen.
-- Glance at the screen (with the head camera) after each keypress: once after START, once
-  after END, before the next START. The separator keeps showing the last state, so any
-  glance between the END of episode N and the START of N+1 recovers episode N completely.
+- Look at the screen (with the head camera) within `hold` s (default 10) of each keypress:
+  after START and after END (and after D). The separator QR is shown only for those `hold`
+  s, then goes blank; a boundary whose code no camera saw is lost (an END no camera saw:
+  the episode is rejected as `unseen_end`). Its TS / TE are in the code, so the exact
+  moment it is seen does not matter. With `hold=0` it is always shown, and any glance
+  between the END of episode N and the START of N+1 recovers episode N completely.
 - Point the cameras at the clock QR now and then for a few seconds during long sessions,
   so each video has clock readings (fit of the clock rate needs >= 60 s of span).
 

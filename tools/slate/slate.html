@@ -6,9 +6,11 @@
 <title>QR slate</title>
 <!-- Station QR slate: clock QR (left) + separator QR (right). Contract:
      docs/qr_slate_spec.md. Offline: open from file://, no network.
-     URL: slate.html?station=S4&tasks=pour,fold,stack[&k=7][&fps=60000/1001][&module=20]
+     URL: slate.html?station=S4&tasks=pour,fold,stack[&k=7][&fps=60000/1001][&module=20][&hold=10]
      k: refreshes per clock code; default: chosen from the measured refresh rate
-     and the camera fps (SlateLogic.chooseK) -->
+     and the camera fps (SlateLogic.chooseK)
+     hold: seconds the separator QR is shown after each Space / Esc / D (default 10;
+     0 = always shown) -->
 <style>
   html, body { margin: 0; height: 100%; background: #101010; color: #eee; overflow: hidden;
     font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; cursor: none; }
@@ -151,7 +153,7 @@
     $('info').style.maxWidth = b.style.width;
     fitText();
     if (clockQr) drawQr(clockCanvas, clockQr);
-    if (sepQr) drawQr(sepCanvas, sepQr);
+    drawSep();
   }
 
   // ---- separator + banner -----------------------------------------------------
@@ -161,15 +163,36 @@
     var name = TASKS[id - 1];
     return 'task ' + id + (name ? ': ' + name : '');
   }
+  // Separator QR shown for params.hold s after each accepted Space / Esc / D, blank
+  // (dark, same size, no code) otherwise: the payload carries TS / TE, so the time
+  // a camera sees it does not matter, only that it sees it before it goes blank.
+  var sepShown = false;
+  function drawSep() {
+    if (!sepQr) return;
+    if (sepShown) { drawQr(sepCanvas, sepQr); return; }
+    var size = (sepQr.getModuleCount() + 2 * QUIET) * modulePx, dpr = window.devicePixelRatio || 1;
+    if (sepCanvas.width !== size) { sepCanvas.width = size; sepCanvas.height = size; }
+    sepCanvas.style.width = (size / dpr) + 'px'; sepCanvas.style.height = (size / dpr) + 'px';
+    var ctx = sepCanvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#1a1a1a'; ctx.fillRect(0, 0, size, size);
+  }
+  function updateSepVisible(now) {
+    var v = L.separatorVisible(state, now, params.hold);
+    if (v === sepShown) return;
+    sepShown = v;
+    drawSep();
+    $('sepbox').style.borderColor = sepShown ? STATUS_COLOR[state.status] : '#2a2a2a';
+  }
   function renderSeparator() {
     var p = L.separatorPayload(SID, STATION, state);
+    sepShown = L.separatorVisible(state, performance.now(), params.hold);
     if (p !== sepPayload) {
       sepPayload = p;
       var prevN = sepQr ? sepQr.getModuleCount() : 0;
       sepQr = encode(p);
-      if (sepQr.getModuleCount() !== prevN && prevN) layout(); else drawQr(sepCanvas, sepQr);
-    }
-    $('sepbox').style.borderColor = STATUS_COLOR[state.status];
+      if (sepQr.getModuleCount() !== prevN && prevN) layout(); else drawSep();
+    } else drawSep();
+    $('sepbox').style.borderColor = sepShown ? STATUS_COLOR[state.status] : '#2a2a2a';
     $('banner').className = state.status;
     $('status').textContent = state.status;
     $('epinfo').textContent = state.status === 'IDLE' ? 'no episode yet' : 'episode ' + state.episode;
@@ -221,7 +244,8 @@
         (TASKS.length ? ' &middot; &larr;/&rarr;/0-' + Math.min(9, TASKS.length) + ' task' : '');
     $('info').innerHTML = 'station <b>' + STATION + '</b> &middot; session <b>' + SID + '</b> &middot; ' +
       (syncInfo ? 'clock K=' + K + (params.k ? '' : ' (auto)') + ', ' + syncInfo.codesPerSec.toFixed(1) +
-        ' codes/s' : 'clock K=' + K + ', measuring refresh') + (hz ? ' @ ' + hz : '') + ' &middot; ' + keys;
+        ' codes/s' : 'clock K=' + K + ', measuring refresh') + (hz ? ' @ ' + hz : '') + ' &middot; ' +
+      (params.hold ? 'episode QR ' + params.hold + ' s after a key' : 'episode QR always') + ' &middot; ' + keys;
   }
 
   // ---- clock: rAF loop ------------------------------------------------------
@@ -285,6 +309,7 @@
       }
     }
     renderElapsed(performance.now());
+    updateSepVisible(performance.now());
     frameNo++;
     sinceCode = (sinceCode + 1) % K;
     requestAnimationFrame(frame);
@@ -359,6 +384,7 @@
     get state() { return state; },
     get clockPayload() { return clockPayload; },
     get sepPayload() { return sepPayload; },
+    get sepShown() { return sepShown; },
     get modulePx() { return modulePx; },
   };
 

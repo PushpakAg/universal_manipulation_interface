@@ -132,6 +132,35 @@ test('parseParams: defaults, station, k, tasks, module, errors', function () {
 
 // --- refresh rate / automatic K -------------------------------------------------
 
+test('parseParams: hold (separator QR seconds after a key)', function () {
+  assert.strictEqual(L.parseParams('').hold, 10);
+  assert.strictEqual(L.parseParams('?hold=0').hold, 0);
+  assert.strictEqual(L.parseParams('?hold=2.5').hold, 2.5);
+  ['?hold=-1', '?hold=x', '?hold=Infinity'].forEach(function (q) {
+    assert.strictEqual(L.parseParams(q).errors.length, 1, q);
+  });
+});
+
+test('separatorVisible: hidden before the first key, shown hold s after Space / Esc / D', function () {
+  var s0 = L.createState(2);
+  assert.strictEqual(L.separatorVisible(s0, 5000, 10), false);
+  assert.strictEqual(L.separatorVisible(s0, 5000, 0), true);         // 0 = always
+  var r = run(s0, [[SPACE, 1000]]);                                     // REC at 1 s
+  assert.strictEqual(L.separatorVisible(r.state, 1000, 10), true);
+  assert.strictEqual(L.separatorVisible(r.state, 10999, 10), true);
+  assert.strictEqual(L.separatorVisible(r.state, 11000, 10), false);
+  r = run(r.state, [[key('ArrowRight'), 20000]]);                       // task select: rejected while REC, no re-show
+  assert.strictEqual(L.separatorVisible(r.state, 20000, 10), false);
+  r = run(r.state, [[SPACE, 30000]]);                                   // DONE: shown again
+  assert.strictEqual(L.separatorVisible(r.state, 39000, 10), true);
+  r = run(r.state, [[D, 45000]]);                                       // DISCARD: shown again
+  assert.strictEqual(L.separatorVisible(r.state, 54000, 10), true);
+  assert.strictEqual(L.separatorVisible(r.state, 55000, 10), false);
+  var s1 = run(L.createState(2), [[SPACE, 1000], [SPACE, 5000]]).state;
+  var s2 = run(s1, [[key('ArrowRight'), 20000]]).state;                 // task select after DONE: no re-show
+  assert.strictEqual(L.separatorVisible(s2, 20000, 10), false);
+});
+
 test('estimateRefreshHz: rate from rAF timestamps, dropped frames, 0.1 ms quantization', function () {
   function stamps(hz, n, drop) {
     var ts = [], t = 1234.5;
