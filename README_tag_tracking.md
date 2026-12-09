@@ -342,6 +342,19 @@ the videos of each task to `<sessions>/<task>/raw_videos/` with `pairs.csv`. Che
 for `unreadable` (video not readable after retries) and `left out` before the second command.
 Tasks are named `task01`, `task02`, ...
 
+Every day of a station (or of several) at once, `scripts_tag_tracking/sort_station.py` on the
+station folder (day folders `YYYY-MM-DD`; per day `inventory.json`, `tasks.yaml` and the log in
+`<workdir>/<station>/<date>/`; days with a `tasks.yaml` are kept, so a rerun continues):
+
+```
+python scripts_tag_tracking/sort_station.py s3://my-bucket/UMI_Collection/station3 -w ~/umi_data/sort
+python scripts_tag_tracking/sort_station.py s3://my-bucket/UMI_Collection/station3 -w ~/umi_data/sort --build
+```
+
+The first proposes every day and ends with a summary per day (tasks, left out, unreadable); check
+the `tasks.yaml` files, then `--build` writes the sessions to `<station>/industrial_data/<date>/<task>/`
+(`-o` for another folder). `--days 2026-11-20,2026-11-21` for some days, `--since 2026-11-25` from a day on, `--redo` to propose again.
+
 ### 1. Corner noise (once per camera model)
 
 From a video of a static camera looking at static tags:
@@ -435,6 +448,16 @@ session's output is also in `<session>/logs/process_station.log`. Without `--tas
 sub-folder with `raw_videos/`. The station's setup calibration must exist (step 2).
 `--start_from pipeline|plan|mcap|upload` resumes a session after a failure (the outputs of the
 earlier steps must be there), e.g. `--tasks task05 --start_from mcap` after freeing disk.
+Sessions that finished before are skipped (summary: `done before`): the last run in their
+`<upload>/<session>/logs/process_station.log` on S3 (the local log without `--upload`) ended with
+`session done` (or the cleanup after a verified upload). So after an interruption the same command
+(also `--jobs ... --job_range 2-3`) goes on with the first unfinished session; `--redo` runs them again.
+`--job_range` also takes a list (`2-3,9,11-12`), to spread one jobs file evenly over several boxes.
+Progress of all boxes, from S3 (each running session writes `<upload>/<session>/logs/status.json`
+every minute: box, step, the newest pipeline log's last line):
+`python scripts_tag_tracking/jobs_status.py --jobs <jobs yaml> [--watch 60]`; a session shown as
+`STOPPED` is not updated any more (its run ended, e.g. the terminal was closed): run the same command
+on that box again.
 Disk: a session on S3 is downloaded only if the free disk holds it plus `--spare_gb` (5 GB:
 processing outputs, one MCAP batch); otherwise it is skipped before downloading (summary:
 `skipped`, enlarge the disk). Session sizes: 10-25 GB (station3 task01: 23.5 GB), so give the

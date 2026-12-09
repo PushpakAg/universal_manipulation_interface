@@ -23,6 +23,22 @@ widths, plan with --ignore_poses) and 15_export_episode_videos.py to <mp4>/<stat
 the local videos are deleted once the export has run (the originals stay in the S3 session).
 After each session (also a failed one) its logs/ are copied to <upload>/<session>/logs/ (or
 <mp4>/<station>/<date>/<task>/logs/), for report_yield.py.
+With --intermediate (jobs yaml: intermediate) every file of the session folder except the videos and the
+MCAP files (pairs.csv, IMU, tag detections, tracking, sync, episodes, setup, plan, logs) is copied to
+<intermediate>/<session>/, the same layout as the local session folder (also after a failed session):
+    <intermediate>/<session>/
+        raw_videos/pairs.csv
+        demos/demo_<serial>_<time>/              imu_data.json; tag_detection.pkl (wrist), tag_corners.pkl and
+                                                 tag_tracking.pkl (head)
+        demos/gripper_calibration_<serial>_<time>/  imu_data.json, tag_detection.pkl, gripper_range.json
+        demos/head_mapping_<serial>_<time>/      imu_data.json, tag_corners.pkl
+        audio_sync_offsets.json
+        tag_tracking/                            episodes.json, bodies.json, gripper_tcp.json, wrist_sync.json, ...
+        dataset_plan.pkl
+        logs/
+A session that finished before is skipped (its log says so: <upload>/<session>/logs/process_station.log
+on S3, or the local one without --upload / --mp4), so the same command resumes after an interruption and
+an instance can take over entries another one has partly done; --redo runs finished sessions again.
 A session that fails does not stop the others. At the end, per session: status, the
 failed step and its log, and the yield (episodes, seconds used). The output of each
 session is also written to <session>/logs/process_station.log.
@@ -44,6 +60,11 @@ Several stations one after the other (--jobs, e.g. example/tag_tracking/process_
     - sessions: ...
 python scripts_tag_tracking/process_station.py --jobs jobs.yaml --mcap --cleanup
 All stations are checked (configs, sessions found) before the first starts; one summary at the end.
+--job_range 1-6 / 7-12 / 13- runs only those entries of the yaml (numbered from 1, as in its comments), e.g.
+one part per instance with the same file; a list too: --job_range 2-3,9,11-12.
+Progress: while a session runs, <upload>/<session>/logs/status.json on S3 (box, step, the newest
+pipeline log's last line, updated every minute; state done / failed at the end). One table for
+all boxes: python scripts_tag_tracking/jobs_status.py --jobs <jobs yaml> [--watch 60].
 Resume after a failure: --start_from pipeline / plan / mcap / upload / export (e.g. after freeing disk).
 
 python scripts_tag_tracking/process_station.py s3://my-bucket/UMI_Collection/station3/industrial_data/2026-11-22 \\
@@ -60,6 +81,8 @@ sys.path.append(ROOT_DIR)
 # %%
 import json
 import pickle
+import socket
+import threading
 import pathlib
 import re
 import subprocess
@@ -174,8 +197,12 @@ def task_path(sessions: str, name: str, date=None) -> str:
     return '/'.join(parts)
 
 
+# not copied to --intermediate: the videos (on S3 in the sessions already) and the outputs (uploaded)
+INTERMEDIATE_EXCLUDE = ['*.mp4', '*.MP4', '*.mov', '*.MOV', '*.mcap', 'mp4_work/*', 'dataset_mcap/*']
+
+
 def station_job(sessions: str, config: str, workdir, tasks, mcap: bool, upload, cleanup_after: bool, name=None,
-        mp4=None, date=None) -> dict:
+        mp4=None, date=None, intermediate=None) -> dict:
     """
     One station's run, checked before anything starts: its sessions (all, or tasks), config,
     local folder, upload prefix.
@@ -209,8 +236,9 @@ def station_job(sessions: str, config: str, workdir, tasks, mcap: bool, upload, 
     if name is None:   # station name: the folder above the sessions folder, e.g. station3/industrial_data
         parts = sessions.split('/')
         name = parts[-2] if len(parts) > 1 and parts[-1] == 'industrial_data' else parts[-1]
+    assert intermediate is None or intermediate.startswith('s3://'), f"intermediate: an s3:// prefix ({intermediate})"
     return {'name': name, 'sessions': sessions, 'config': config, 'on_s3': on_s3, 'root': root, 'names': names,
-        'upload': upload, 'mp4': mp4, 'date': date}
+        'upload': upload, 'mp4': mp4, 'date': date, 'intermediate': intermediate}
 
 
 STEPS = ['download', 'pipeline', 'plan', 'mcap', 'upload', 'export']
@@ -223,8 +251,121 @@ def free_gb(path: pathlib.Path) -> float:
     return shutil.disk_usage(path).free / 1e9
 
 
+DONE_PREFIX = 'session done'
+STATUS_FILE = 'status.json'
+
+
+def put_text(url: str, text: str) -> bool:
+    """
+    Write a small text file to S3.
+    """
+    return subprocess.run(['aws', 's3', 'cp', '--quiet', '-', url], input=text, text=True,
+        capture_output=True).returncode == 0
+
+
+def last_progress(session: pathlib.Path) -> tuple:
+    """
+    The newest pipeline log of a session (not process_station.log) and its last line (progress bars:
+    the last update after a carriage return).
+    """
+    logs = [p for p in session.joinpath('logs').glob('*.log') if p.name != 'process_station.log']
+    if not logs:
+        return None, None
+    newest = max(logs, key=lambda p: p.stat().st_mtime)
+    with newest.open('rb') as f:
+        f.seek(max(0, newest.stat().st_size - 4000))
+        tail = f.read().decode('utf-8', 'replace')
+    lines = [l.strip() for l in re.split(r'[\r\n]', tail) if l.strip()]
+    return newest.name, (lines[-1][:200] if lines else None)
+
+
+class Heartbeat:
+    """
+    <logs_url>status.json while a session runs: box, step, the newest pipeline log and its last line,
+    updated every interval seconds and on every step; at the end the state (done / failed / skipped,
+    or crashed if process() raised). jobs_status.py reads it: a run that stopped (terminal closed)
+    is a running state that is not updated any more. No-op without logs_url.
+    """
+    def __init__(self, logs_url, job_name: str, name: str, session: pathlib.Path, interval: float = 60.0):
+        self.url = f"{logs_url}{STATUS_FILE}" if logs_url else None
+        self.info = {'host': socket.gethostname(), 'job': job_name, 'session': name, 'pid': os.getpid(),
+            'started': time.time()}
+        self.session, self.interval = session, interval
+        self._step, self.result = 'starting', None
+        self._wake, self._stop = threading.Event(), threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    @property
+    def step(self):
+        return self._step
+
+    @step.setter
+    def step(self, value):
+        self._step = value
+        self._wake.set()
+
+    def post(self, state: str, **extra) -> dict:
+        log_name, line = last_progress(self.session)
+        status = dict(self.info, state=state, step=self._step, log=log_name, progress=line, updated=time.time(), **extra)
+        if self.url:
+            put_text(self.url, json.dumps(status, indent=1))
+        return status
+
+    def _loop(self):
+        while not self._stop.is_set():
+            self.post('running')
+            self._wake.wait(self.interval)
+            self._wake.clear()
+
+    def __enter__(self):
+        if self.url:
+            self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._stop.set()
+        self._wake.set()
+        if self.url:
+            self._thread.join()
+        if exc_type is not None:
+            self.post('crashed', failed=f"{exc_type.__name__}: {exc}")
+        elif self.result:
+            status, failed, plan_yield = self.result
+            self.post('done' if status == 'ok' else status, failed=failed, **{'yield': plan_yield})
+        return False
+
+
+def fetch_log(url: str):
+    """
+    A text file on S3, or None if it is not there.
+    """
+    out = subprocess.run(['aws', 's3', 'cp', '--quiet', url, '-'], capture_output=True, text=True)
+    return out.stdout if out.returncode == 0 else None
+
+
+def session_done(log_text) -> bool:
+    """
+    Whether the last run in a process_station.log finished the session: its "session done" line
+    (or, logs of earlier versions, the cleanup after a verified upload).
+    """
+    if not log_text:
+        return False
+    last = log_text.rsplit('\n===== ', 1)[-1]
+    return any(l.startswith(DONE_PREFIX) or l.startswith('cleanup: deleted') for l in last.splitlines())
+
+
+def logs_url_of(job: dict, name: str):
+    """
+    Where a session's logs/ are copied to: <upload>/<session>/logs/, <mp4>/<station>/<date>/<task>/logs/, or None.
+    """
+    upload, mp4 = job['upload'], job.get('mp4')
+    return f"{upload.rstrip('/')}/{name}/logs/" if upload else \
+        f"{mp4.rstrip('/')}/{task_path(job['sessions'], name, job.get('date'))}/logs/" if mp4 else None
+
+
 def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_workers, start_from='download',
-        batch_size: int = 10, spare_gb: float = 5.0, n_mosaic: int = 0, mp4_jobs: int = 4) -> list:
+        batch_size: int = 10, spare_gb: float = 5.0, n_mosaic: int = 0, mp4_jobs: int = 4,
+        redo: bool = False) -> list:
     """
     Run one station's sessions; returns per session (name, status, failed step, yield, minutes).
     """
@@ -234,10 +375,21 @@ def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_
     summary = list()
     for name in job['names']:
         session = job['root'].joinpath(name)
-        session.joinpath('logs').mkdir(parents=True, exist_ok=True)
         t0 = time.time()
+        logs_url = logs_url_of(job, name)
+        if not redo:
+            local_log = session.joinpath('logs', 'process_station.log')
+            log_text = fetch_log(logs_url + 'process_station.log') if logs_url else \
+                local_log.read_text() if local_log.is_file() else None
+            if session_done(log_text):
+                where = logs_url or str(local_log.parent)
+                print(f"\n============= {job['name']} {name}: done before ({where}), skipped (--redo: again)", flush=True)
+                summary.append((f"{job['name']} {name}", 'done before', None, None, (time.time() - t0) / 60))
+                continue
+        session.joinpath('logs').mkdir(parents=True, exist_ok=True)
         status, failed, plan_yield = 'ok', None, None
-        with session.joinpath('logs', 'process_station.log').open('a') as log:
+        with Heartbeat(logs_url, job['name'], name, session) as hb, \
+                session.joinpath('logs', 'process_station.log').open('a') as log:
             log.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
             print(f"\n============= {job['name']} {name} =============", flush=True)
             steps = list()
@@ -251,6 +403,7 @@ def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_
                         f"needed ({missing_gb:.1f} GB to download + {spare_gb:.0f} GB for processing); enlarge the disk"
                     print(failed, flush=True)
                     log.write(failed + '\n')
+                    hb.result = (status, failed, None)
                     summary.append((f"{job['name']} {name}", status, failed, None, (time.time() - t0) / 60))
                     continue
                 steps.append(('download', ['aws', 's3', 'sync', f"{sessions}/{name}", session, '--only-show-errors']))
@@ -282,6 +435,7 @@ def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_
                         f"needed (videos {videos_gb:.1f} GB); free disk, or upload (--upload exports in batches)"
                     print(failed, flush=True)
                     log.write(failed + '\n')
+                    hb.result = (status, failed, None)
                     summary.append((f"{job['name']} {name}", status, failed, None, (time.time() - t0) / 60))
                     continue
                 steps.append(('mcap', [py, 'scripts_tag_tracking/07_export_mcap.py', '-i', session, '-c', config,
@@ -290,6 +444,7 @@ def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_
                 steps.append(('upload', ['aws', 's3', 'sync', session.joinpath('dataset_mcap'),
                     f"{upload.rstrip('/')}/{name}/", '--only-show-errors']))
             for step, cmd in steps:
+                hb.step = step
                 code, lines = run(cmd, log)
                 if step in ('pipeline', 'plan --keep_gaps'):
                     found = [l for l in lines if re.match(r'\d+ episodes, ', l.strip())]
@@ -315,6 +470,7 @@ def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_
                 for b0 in range(0, n_episodes, batch_size):
                     batch = list(range(b0, min(b0 + batch_size, n_episodes)))
                     print(f"MCAP episodes {batch[0]}-{batch[-1]} of {n_episodes}", flush=True)
+                    hb.step = f"mcap episodes {batch[0]}-{batch[-1]} of {n_episodes}"
                     code, _ = run([py, 'scripts_tag_tracking/07_export_mcap.py', '-i', session, '-c', config,
                         '-e', ','.join(str(k) for k in batch),
                         *(['-j', min(num_workers, 4)] if num_workers else ['-j', 4])], log)
@@ -347,15 +503,38 @@ def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_
                 print(done, flush=True)
                 log.write(done + '\n')
                 plan_yield = f"{plan_yield}\n  {done}"
+            hb.step = 'upload logs'
+            if status == 'ok':
+                # marks the session finished: skipped when the command runs again (without --redo)
+                log.write(f"{DONE_PREFIX}: {plan_yield.splitlines()[0] if plan_yield else 'ok'}\n")
             # the session's logs next to its output, also when it failed (report_yield.py: why time was lost)
-            logs_url = f"{upload.rstrip('/')}/{name}/logs/" if upload else \
-                f"{mp4.rstrip('/')}/{task_path(sessions, name, job.get('date'))}/logs/" if mp4 else None
             if logs_url and session.joinpath('logs').is_dir():
                 log.flush()
                 if run(['aws', 's3', 'sync', session.joinpath('logs'), logs_url, '--only-show-errors'], log)[0] != 0:
                     print(f"logs not uploaded to {logs_url}", flush=True)
+            if job.get('intermediate'):
+                url = f"{job['intermediate'].rstrip('/')}/{name}/"
+                excludes = [x for pattern in INTERMEDIATE_EXCLUDE for x in ('--exclude', pattern)]
+                if run(['aws', 's3', 'sync', session, url, *excludes, '--only-show-errors'], log)[0] != 0:
+                    print(f"intermediate files not uploaded to {url}", flush=True)
+            hb.result = (status, failed, plan_yield)
         summary.append((f"{job['name']} {name}", status, failed, plan_yield, (time.time() - t0) / 60))
     return summary
+
+
+def select_jobs(entries: list, job_range: str) -> list:
+    """
+    The entries numbered first..last (from 1, inclusive) of a jobs yaml: '7-12', '13-' (to the end), '5',
+    or a comma separated list of those ('2-3,9,11-12'), in that order, each entry once.
+    """
+    numbers = list()
+    for part in job_range.split(','):
+        first, _, last = part.strip().partition('-')
+        first = int(first)
+        last = len(entries) if part.strip().endswith('-') else int(last) if last else first
+        assert 1 <= first <= last <= len(entries), f"--job_range {job_range}: the yaml has entries 1-{len(entries)}"
+        numbers += [k for k in range(first, last + 1) if k not in numbers]
+    return [entries[k - 1] for k in numbers]
 
 
 # %%
@@ -365,7 +544,9 @@ def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_
 @click.option('-w', '--workdir', default=None, help='Local folder for the sessions (required for s3:// sessions)')
 @click.option('--tasks', default=None, help='Comma separated session names, default all')
 @click.option('--jobs', 'jobs_yaml', default=None,
-    help='Several stations, one after the other: yaml list of {sessions, config, workdir, tasks, upload, date} (instead of SESSIONS)')
+    help='Several stations, one after the other: yaml list of {sessions, config, workdir, tasks, upload, intermediate, date} (instead of SESSIONS)')
+@click.option('--intermediate', default=None,
+    help="s3:// prefix: each session's files except videos and MCAP files to <intermediate>/<session>/ (jobs yaml: per entry)")
 @click.option('--no_keep_gaps', is_flag=True, default=False, help='Drop episodes with tracking gaps (no --keep_gaps plan)')
 @click.option('--mcap', is_flag=True, default=False, help='Export the episode MCAP files')
 @click.option('--upload', default=None, help='s3:// prefix: upload each session\'s MCAP files to <upload>/<session>/')
@@ -383,31 +564,40 @@ def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_
 @click.option('--mosaic', 'n_mosaic', type=int, default=0, help='With --videos_only: mosaics per task (1000: all)')
 @click.option('--mp4_jobs', type=int, default=4, help='With --videos_only: episodes exported at the same time')
 @click.option('--date', default=None, help='With --videos_only: the recording day of sessions without a date in their path')
+@click.option('--job_range', default=None,
+    help='With --jobs: only these entries, numbered from 1 (e.g. 1-6, 7-12, 13-, 5, 2-3,9,11-12): one part per instance')
+@click.option('--redo', is_flag=True, default=False,
+    help='Run sessions that finished before again (default: skipped, their log on S3 says done)')
 @click.option('-j', '--num_workers', type=int, default=None, help='Parallel processes per step, default all cores')
-def main(sessions, config, workdir, tasks, jobs_yaml, no_keep_gaps, mcap, upload, cleanup_after, start_from,
-        spare_gb, batch_size, videos_only, mp4, n_mosaic, mp4_jobs, date, num_workers):
+def main(sessions, config, workdir, tasks, jobs_yaml, intermediate, no_keep_gaps, mcap, upload, cleanup_after, start_from,
+        spare_gb, batch_size, videos_only, mp4, n_mosaic, mp4_jobs, date, job_range, redo, num_workers):
     assert bool(videos_only) == bool(mp4), "--videos_only and --mp4 go together"
     if jobs_yaml:
         assert sessions is None and config is None, "--jobs replaces SESSIONS / -c (give them per station in the yaml)"
         entries = yaml.safe_load(open(os.path.expanduser(jobs_yaml), 'r'))
         assert isinstance(entries, list) and entries, f"{jobs_yaml}: a list of stations expected"
+        if job_range:
+            entries = select_jobs(entries, job_range)
+            print(f"--job_range {job_range}: " + ', '.join(str(e.get('name', e['sessions'])) for e in entries), flush=True)
         for k, e in enumerate(entries):
             missing = [key for key in ('sessions', 'config') if not e.get(key)]
             assert not missing, f"{jobs_yaml}, station {k + 1} ({e.get('sessions')}): {', '.join(missing)} not set " \
                 "(a station needs its tag tracking config with setup_calibration, README step 2)"
         # every station checked before the first starts
         jobs = [station_job(e['sessions'], e['config'], e.get('workdir'), e.get('tasks'), mcap, e.get('upload'),
-            cleanup_after, e.get('name'), mp4, e.get('date')) for e in entries]
+            cleanup_after, e.get('name'), mp4, e.get('date'), e.get('intermediate') or intermediate) for e in entries]
     else:
         assert sessions and config, "SESSIONS and -c, or --jobs"
-        jobs = [station_job(sessions, config, workdir, tasks, mcap, upload, cleanup_after, mp4=mp4, date=date)]
+        assert not job_range, "--job_range selects entries of --jobs"
+        jobs = [station_job(sessions, config, workdir, tasks, mcap, upload, cleanup_after, mp4=mp4, date=date,
+            intermediate=intermediate)]
     for job in jobs:
         print(f"{job['name']}: {len(job['names'])} sessions: {', '.join(job['names'])}", flush=True)
 
     summary = list()
     for job in jobs:
         summary += process(job, no_keep_gaps, mcap, cleanup_after, num_workers, start_from, batch_size, spare_gb,
-            n_mosaic, mp4_jobs)
+            n_mosaic, mp4_jobs, redo)
 
     print("\n============= summary =============")
     for name, status, failed, plan_yield, minutes in summary:
