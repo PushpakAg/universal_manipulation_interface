@@ -12,6 +12,9 @@ import pathlib
 import tempfile
 import process_station
 
+# no S3 in the tests: no session finished before unless a test says so
+process_station.fetch_log = lambda url: None
+
 
 def make_session(root: pathlib.Path) -> pathlib.Path:
     s = root.joinpath('task01')
@@ -278,7 +281,55 @@ def test_intermediate_upload():
         assert not [c for c in syncs if '/inter/' in c[4]], syncs
 
 
+def test_skip_done():
+    import pickle
+    done_log = "\n===== 2026-12-09 01:00:00 =====\n$ x\n12 episodes, 300.0s of 600.0s used (50%)\n" \
+        "cleanup: deleted 6 videos, 6 raw_videos entries, 0 MCAP files (4.5 GB); ...\n"
+    failed_again = done_log + "\n===== 2026-12-09 03:00:00 =====\n$ x\nAssertionError: 01_extract_gopro_imu.py failed\n"
+    assert process_station.session_done(done_log)
+    assert process_station.session_done("\n===== t =====\nsession done: 3 episodes\n")
+    assert not process_station.session_done(failed_again), "the last run decides"
+    assert not process_station.session_done("\n===== t =====\n$ aws s3 sync ...\n") and not process_station.session_done(None)
+    with tempfile.TemporaryDirectory() as tmp:
+        s = make_session(pathlib.Path(tmp))
+        pickle.dump([{}] * 3, s.joinpath('dataset_plan.pkl').open('wb'))
+        calls, fetched = list(), list()
+
+        def fake_run(cmd, log):
+            cmd = [str(c) for c in cmd]
+            calls.append(cmd)
+            if '07_export_mcap.py' in ' '.join(cmd):
+                for k in range(3):
+                    s.joinpath('dataset_mcap', f'episode_{k:06d}.mcap').write_bytes(b'm')
+            return 0, []
+        process_station.run = fake_run
+        process_station.s3_sizes = lambda url: {f'episode_{k:06d}.mcap': 1 for k in range(3)}
+        logs = {'s3://b/up/task01/logs/process_station.log': done_log}
+        process_station.fetch_log = lambda url: fetched.append(url) or logs.get(url)
+        job = {'name': 'station1', 'sessions': tmp, 'config': 'c.yaml', 'on_s3': False, 'root': s.parent,
+            'names': ['task01'], 'upload': 's3://b/up'}
+        # finished before (its log on S3): nothing runs
+        summary = process_station.process(job, False, True, True, None, start_from='mcap')
+        assert summary[0][1] == 'done before' and calls == [], (summary, calls)
+        assert fetched == ['s3://b/up/task01/logs/process_station.log'], fetched
+        # --redo: runs, and its log ends with the done line
+        summary = process_station.process(job, False, True, False, None, start_from='mcap', redo=True)
+        assert summary[0][1] == 'ok' and calls, summary
+        text = s.joinpath('logs', 'process_station.log').read_text()
+        assert process_station.session_done(text) and 'session done: 3 MCAP files' in text, text
+        # last run failed: runs again
+        calls.clear()
+        logs['s3://b/up/task01/logs/process_station.log'] = failed_again
+        assert process_station.process(job, False, True, False, None, start_from='mcap')[0][1] == 'ok' and calls
+        # without upload: the local log decides
+        calls.clear()
+        job['upload'] = None
+        assert process_station.process(job, False, False, False, None, start_from='mcap')[0][1] == 'done before' and not calls
+    process_station.fetch_log = lambda url: None
+
+
 if __name__ == '__main__':
+    test_skip_done()
     test_intermediate_upload()
     test_select_jobs()
     test_jobs_videos_only()

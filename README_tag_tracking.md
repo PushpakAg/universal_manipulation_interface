@@ -400,6 +400,10 @@ session's output is also in `<session>/logs/process_station.log`. Without `--tas
 sub-folder with `raw_videos/`. The station's setup calibration must exist (step 2).
 `--start_from pipeline|plan|mcap|upload` resumes a session after a failure (the outputs of the
 earlier steps must be there), e.g. `--tasks task05 --start_from mcap` after freeing disk.
+Sessions that finished before are skipped (summary: `done before`): the last run in their
+`<upload>/<session>/logs/process_station.log` on S3 (the local log without `--upload`) ended with
+`session done` (or the cleanup after a verified upload). So after an interruption the same command
+(also `--jobs ... --job_range 2-3`) goes on with the first unfinished session; `--redo` runs them again.
 Disk: a session on S3 is downloaded only if the free disk holds it plus `--spare_gb` (5 GB:
 processing outputs, one MCAP batch); otherwise it is skipped before downloading (summary:
 `skipped`, enlarge the disk). Session sizes: 10-25 GB (station3 task01: 23.5 GB), so give the

@@ -36,6 +36,9 @@ MCAP files (pairs.csv, IMU, tag detections, tracking, sync, episodes, setup, pla
         tag_tracking/                            episodes.json, bodies.json, gripper_tcp.json, wrist_sync.json, ...
         dataset_plan.pkl
         logs/
+A session that finished before is skipped (its log says so: <upload>/<session>/logs/process_station.log
+on S3, or the local one without --upload / --mp4), so the same command resumes after an interruption and
+an instance can take over entries another one has partly done; --redo runs finished sessions again.
 A session that fails does not stop the others. At the end, per session: status, the
 failed step and its log, and the yield (episodes, seconds used). The output of each
 session is also written to <session>/logs/process_station.log.
@@ -243,8 +246,40 @@ def free_gb(path: pathlib.Path) -> float:
     return shutil.disk_usage(path).free / 1e9
 
 
+DONE_PREFIX = 'session done'
+
+
+def fetch_log(url: str):
+    """
+    A text file on S3, or None if it is not there.
+    """
+    out = subprocess.run(['aws', 's3', 'cp', '--quiet', url, '-'], capture_output=True, text=True)
+    return out.stdout if out.returncode == 0 else None
+
+
+def session_done(log_text) -> bool:
+    """
+    Whether the last run in a process_station.log finished the session: its "session done" line
+    (or, logs of earlier versions, the cleanup after a verified upload).
+    """
+    if not log_text:
+        return False
+    last = log_text.rsplit('\n===== ', 1)[-1]
+    return any(l.startswith(DONE_PREFIX) or l.startswith('cleanup: deleted') for l in last.splitlines())
+
+
+def logs_url_of(job: dict, name: str):
+    """
+    Where a session's logs/ are copied to: <upload>/<session>/logs/, <mp4>/<station>/<date>/<task>/logs/, or None.
+    """
+    upload, mp4 = job['upload'], job.get('mp4')
+    return f"{upload.rstrip('/')}/{name}/logs/" if upload else \
+        f"{mp4.rstrip('/')}/{task_path(job['sessions'], name, job.get('date'))}/logs/" if mp4 else None
+
+
 def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_workers, start_from='download',
-        batch_size: int = 10, spare_gb: float = 5.0, n_mosaic: int = 0, mp4_jobs: int = 4) -> list:
+        batch_size: int = 10, spare_gb: float = 5.0, n_mosaic: int = 0, mp4_jobs: int = 4,
+        redo: bool = False) -> list:
     """
     Run one station's sessions; returns per session (name, status, failed step, yield, minutes).
     """
@@ -254,8 +289,18 @@ def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_
     summary = list()
     for name in job['names']:
         session = job['root'].joinpath(name)
-        session.joinpath('logs').mkdir(parents=True, exist_ok=True)
         t0 = time.time()
+        logs_url = logs_url_of(job, name)
+        if not redo:
+            local_log = session.joinpath('logs', 'process_station.log')
+            log_text = fetch_log(logs_url + 'process_station.log') if logs_url else \
+                local_log.read_text() if local_log.is_file() else None
+            if session_done(log_text):
+                where = logs_url or str(local_log.parent)
+                print(f"\n============= {job['name']} {name}: done before ({where}), skipped (--redo: again)", flush=True)
+                summary.append((f"{job['name']} {name}", 'done before', None, None, (time.time() - t0) / 60))
+                continue
+        session.joinpath('logs').mkdir(parents=True, exist_ok=True)
         status, failed, plan_yield = 'ok', None, None
         with session.joinpath('logs', 'process_station.log').open('a') as log:
             log.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
@@ -367,9 +412,10 @@ def process(job: dict, no_keep_gaps: bool, mcap: bool, cleanup_after: bool, num_
                 print(done, flush=True)
                 log.write(done + '\n')
                 plan_yield = f"{plan_yield}\n  {done}"
+            if status == 'ok':
+                # marks the session finished: skipped when the command runs again (without --redo)
+                log.write(f"{DONE_PREFIX}: {plan_yield.splitlines()[0] if plan_yield else 'ok'}\n")
             # the session's logs next to its output, also when it failed (report_yield.py: why time was lost)
-            logs_url = f"{upload.rstrip('/')}/{name}/logs/" if upload else \
-                f"{mp4.rstrip('/')}/{task_path(sessions, name, job.get('date'))}/logs/" if mp4 else None
             if logs_url and session.joinpath('logs').is_dir():
                 log.flush()
                 if run(['aws', 's3', 'sync', session.joinpath('logs'), logs_url, '--only-show-errors'], log)[0] != 0:
@@ -423,9 +469,11 @@ def select_jobs(entries: list, job_range: str) -> list:
 @click.option('--date', default=None, help='With --videos_only: the recording day of sessions without a date in their path')
 @click.option('--job_range', default=None,
     help='With --jobs: only these entries, numbered from 1 (e.g. 1-6, 7-12, 13-, 5): one part per instance')
+@click.option('--redo', is_flag=True, default=False,
+    help='Run sessions that finished before again (default: skipped, their log on S3 says done)')
 @click.option('-j', '--num_workers', type=int, default=None, help='Parallel processes per step, default all cores')
 def main(sessions, config, workdir, tasks, jobs_yaml, intermediate, no_keep_gaps, mcap, upload, cleanup_after, start_from,
-        spare_gb, batch_size, videos_only, mp4, n_mosaic, mp4_jobs, date, job_range, num_workers):
+        spare_gb, batch_size, videos_only, mp4, n_mosaic, mp4_jobs, date, job_range, redo, num_workers):
     assert bool(videos_only) == bool(mp4), "--videos_only and --mp4 go together"
     if jobs_yaml:
         assert sessions is None and config is None, "--jobs replaces SESSIONS / -c (give them per station in the yaml)"
@@ -452,7 +500,7 @@ def main(sessions, config, workdir, tasks, jobs_yaml, intermediate, no_keep_gaps
     summary = list()
     for job in jobs:
         summary += process(job, no_keep_gaps, mcap, cleanup_after, num_workers, start_from, batch_size, spare_gb,
-            n_mosaic, mp4_jobs)
+            n_mosaic, mp4_jobs, redo)
 
     print("\n============= summary =============")
     for name, status, failed, plan_yield, minutes in summary:
