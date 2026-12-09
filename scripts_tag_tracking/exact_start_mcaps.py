@@ -11,7 +11,10 @@ dropped. Message times and every other topic stay as they are. Metadata, one lay
 export wrote the input: recording with video_start exact, the camera records; no sync record (its
 camera{j}_sync_frame is frame 0 for every video now, the clock offsets are in the message times) and
 no source record. MCAP files already exported with --exact_start keep their video (metadata as
-above). Every output is checked against its input before it is kept: the same channels, every other
+above). --swap_list: the listed files (recorded with the grippers in the other hands than the config said)
+also get robot0 / robot1 exchanged (topics, wrist videos, camera records except role, per-robot
+recording values; as swap_left_right.py does for the episode videos). Every output is checked
+against its input before it is kept: the same channels, every other
 topic's messages unchanged, per camera one frame per step at the input frame's time, the frames after
 the re-encoded ones the input's.
 
@@ -24,6 +27,8 @@ to redo).
 
 python scripts_tag_tracking/exact_start_mcaps.py s3://bucket/umi_data/industrial_data/station1 -o s3://bucket/umi_data/industrial_data_exact/station1 -w ~/exact_work
 python scripts_tag_tracking/exact_start_mcaps.py ~/data/station1/task02/dataset_mcap/episode_000003.mcap -o ~/data/exact
+python scripts_tag_tracking/exact_start_mcaps.py s3://bucket/umi_data/industrial_data/station1/2026-11-22/task06/episode_000001.mcap \\
+    --swap_list left_right_switch_mcap.csv -o ~/exact_check -w ~/exact_check/work      # grippers in the other hands
 """
 # %%
 import sys
@@ -38,6 +43,7 @@ import base64
 import concurrent.futures
 import json
 import pathlib
+import re
 import subprocess
 from fractions import Fraction
 import click
@@ -51,10 +57,54 @@ from umi.common.hevc_util import cut_to_steps
 DROP_RECORDS = ('sync', 'source')
 
 
-def exact_start(in_path: str, out_path: str) -> str:
+def swap_left_right(messages: list, channels: dict, metadata: dict) -> tuple:
     """
-    Rewrite one episode MCAP with every camera video starting at the episode's first step.
-    Returns a one-line summary.
+    An episode recorded with the grippers in the other hands than the config said: robot0 and robot1
+    exchanged. Messages of robot0/* go to robot1/* and back, /cameras/camera0/* to camera1/* (video
+    frame_id with them); recording robot0_* / robot1_* values exchanged; camera0 / camera1 records
+    exchanged except their role (right_wrist / left_wrist stays with the position). Returns
+    (messages, metadata).
+    """
+    topic_id = {c.topic: i for i, c in channels.items()}
+    partner = dict()
+    for i, c in channels.items():
+        for a, b in (('robot0/', 'robot1/'), ('robot1/', 'robot0/'),
+                ('/cameras/camera0/', '/cameras/camera1/'), ('/cameras/camera1/', '/cameras/camera0/')):
+            if c.topic.startswith(a):
+                other = b + c.topic[len(a):]
+                assert other in topic_id, f"swap: {c.topic} has no {other}"
+                partner[i] = topic_id[other]
+    assert partner, "swap: no robot0 / robot1 topics"
+    frame_ids = {'camera0': 'camera1', 'camera1': 'camera0'}
+
+    def moved(cid, t, p, d):
+        if cid not in partner:
+            return cid, t, p, d
+        topic = channels[cid].topic
+        if topic.startswith('/cameras/') and topic.endswith('/video'):
+            m = json.loads(d)
+            m['frame_id'] = frame_ids.get(m.get('frame_id'), m.get('frame_id'))
+            d = json.dumps(m).encode()
+        return partner[cid], t, p, d
+    messages = [moved(*m) for m in messages]
+
+    metadata = {name: dict(record) for name, record in metadata.items()}
+    recording = metadata.get('recording', {})
+    for key in list(recording):
+        if key.startswith('robot0_') and 'robot1_' + key[len('robot0_'):] in recording:
+            other = 'robot1_' + key[len('robot0_'):]
+            recording[key], recording[other] = recording[other], recording[key]
+    if 'camera0' in metadata and 'camera1' in metadata:
+        a, b = metadata['camera0'], metadata['camera1']
+        metadata['camera0'] = {k: (a[k] if k == 'role' else b[k]) for k in a if k in b}
+        metadata['camera1'] = {k: (b[k] if k == 'role' else a[k]) for k in b if k in a}
+    return messages, metadata
+
+
+def exact_start(in_path: str, out_path: str, swap: bool = False) -> str:
+    """
+    Rewrite one episode MCAP with every camera video starting at the episode's first step
+    (swap: also robot0 / robot1 exchanged, see swap_left_right). Returns a one-line summary.
     """
     with open(in_path, 'rb') as f:
         reader = make_reader(f)
@@ -64,10 +114,13 @@ def exact_start(in_path: str, out_path: str) -> str:
         attachments = list(reader.iter_attachments())
         messages = [(channel.id, message.log_time, message.publish_time, message.data)
             for _, channel, message in reader.iter_messages(log_time_order=True)]
+    channels = summary.channels
+    original_metadata = metadata
+    if swap:
+        messages, metadata = swap_left_right(messages, channels, metadata)
     recording = metadata.get('recording', {})
     already_exact = recording.get('video_start') == 'exact'
 
-    channels = summary.channels
     topic_id = {c.topic: i for i, c in channels.items()}
     gripper = topic_id.get('robot0/gripper/state')
     assert gripper is not None, f"{in_path}: no robot0/gripper/state"
@@ -116,12 +169,36 @@ def exact_start(in_path: str, out_path: str) -> str:
                 media_type=a.media_type, data=a.data)
         writer.finish()
     problems = check(messages, channels, steps, starts if not already_exact else None, out_path)
+    if swap:
+        problems += check_swap(original_metadata, out_path)
     assert not problems, f"{in_path}: output differs from the input: {'; '.join(problems)}"
+    swapped = '; left / right swapped' if swap else ''
     if already_exact:
-        return f"already exact start, video kept, metadata in the layout; checked"
+        return f"already exact start, video kept, metadata in the layout{swapped}; checked"
     return f"{n} frames per camera from the episode start; start frame " + \
         ', '.join(f"{cam} {starts[cam]}" + (' (re-encoded to the next keyframe)' if reencoded[cam] else ' (keyframe)')
-            for cam in sorted(starts)) + '; checked'
+            for cam in sorted(starts)) + f"{swapped}; checked"
+
+
+def check_swap(before: dict, out_path: str) -> list:
+    """
+    Swapped output against the input's metadata: camera0 / camera1 calibrations and the robot0 /
+    robot1 TCPs exchanged, roles kept.
+    """
+    with open(out_path, 'rb') as f:
+        after = {m.name: dict(m.metadata) for m in make_reader(f).iter_metadata()}
+    problems = list()
+    for a, b in (('camera0', 'camera1'), ('camera1', 'camera0')):
+        if after[a].get('serial') != before[b].get('serial') or after[a].get('fx') != before[b].get('fx'):
+            problems.append(f"swap: {a} is not the input's {b} camera")
+        if after[a].get('role') != before[a].get('role'):
+            problems.append(f"swap: {a} role changed")
+    rec_a, rec_b = after['recording'], before['recording']
+    for g, h in ((0, 1), (1, 0)):
+        key, other = f'robot{g}_tcp_in_camera_m', f'robot{h}_tcp_in_camera_m'
+        if key in rec_b and rec_a.get(key) != rec_b.get(other):
+            problems.append(f"swap: {key} is not the input's {other}")
+    return problems
 
 
 def with_exact_start(recording: dict) -> dict:
@@ -189,7 +266,7 @@ def s3_size(url: str):
     return int(out.stdout) if out.returncode == 0 else None
 
 
-def process(path: str, task: str, output: str, workdir: pathlib.Path, overwrite: bool) -> str:
+def process(path: str, task: str, output: str, workdir: pathlib.Path, overwrite: bool, swap: bool = False) -> str:
     name = os.path.basename(path)
     rel = '/'.join(p for p in (task or '').split('/') if p and p != '.')
     target = '/'.join(x for x in (output.rstrip('/'), rel, name) if x)
@@ -209,7 +286,7 @@ def process(path: str, task: str, output: str, workdir: pathlib.Path, overwrite:
         if path.startswith('s3://'):
             subprocess.run(['aws', 's3', 'cp', path, local_in, '--only-show-errors'], check=True)
         os.makedirs(os.path.dirname(local_out), exist_ok=True)
-        done = exact_start(local_in, local_out + '.part')
+        done = exact_start(local_in, local_out + '.part', swap)
         os.replace(local_out + '.part', local_out)
         if target.startswith('s3://'):
             subprocess.run(['aws', 's3', 'cp', local_out, target, '--only-show-errors'], check=True)
@@ -228,7 +305,9 @@ def process(path: str, task: str, output: str, workdir: pathlib.Path, overwrite:
 @click.option('-w', '--workdir', default=None, help='Local folder for downloads and uploads (needed with S3)')
 @click.option('-j', '--jobs', type=int, default=2, help='MCAP files at a time (each holds one MCAP in memory)')
 @click.option('--overwrite', is_flag=True, default=False, help='Redo files already in the output')
-def main(source, output, workdir, jobs, overwrite):
+@click.option('--swap_list', default=None, help='CSV / text file with the .mcap URIs or paths (any column) recorded with '
+    'the grippers in the other hands: robot0 / robot1 exchanged in those (see swap_left_right)')
+def main(source, output, workdir, jobs, overwrite, swap_list):
     from report_episodes import list_mcaps
     from describe_mcaps import read_paths_csv
     if not output.startswith('s3://'):
@@ -246,11 +325,17 @@ def main(source, output, workdir, jobs, overwrite):
     assert workdir or not needs_workdir, "S3 input or output: give a local --workdir"
     workdir = pathlib.Path(os.path.expanduser(workdir or output)).absolute()
     workdir.mkdir(parents=True, exist_ok=True)
-    print(f"{len(files)} MCAP files -> {output}", flush=True)
+    swap = set()
+    if swap_list:
+        swap = set(re.findall(r'\S+?\.mcap\b', open(os.path.expanduser(swap_list)).read().replace(',', ' ')))
+        assert swap, f"no .mcap paths in {swap_list}"
+    n_swap = sum(path in swap for path, _, _ in files)
+    print(f"{len(files)} MCAP files -> {output}" + (f", {n_swap} with left / right swapped ({swap_list})" if swap_list else ''),
+        flush=True)
 
     failed = 0
     with concurrent.futures.ProcessPoolExecutor(jobs) as pool:
-        futures = {pool.submit(process, path, task, output, workdir, overwrite): (path, task)
+        futures = {pool.submit(process, path, task, output, workdir, overwrite, path in swap): (path, task)
             for path, _, task in sorted(files, key=lambda f: (f[2], f[0]))}
         for k, future in enumerate(concurrent.futures.as_completed(futures), 1):
             path, task = futures[future]
