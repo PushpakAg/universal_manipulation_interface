@@ -25,10 +25,14 @@ CHI2_2_MEDIAN = scipy.stats.chi2.median(8 - 6)
 def single_tag_view(camera: FisheyeCamera, corners: np.ndarray, tag_size: float):
     """
     Best single-tag fit: (SSE px^2, cosine of viewing angle).
-    Not finite if the fit fails, e.g. corners at the fisheye image edge
+    Not finite if the fit fails or has no solution, e.g. corners at the fisheye image edge
     where the lens model is invalid; see is_usable_view.
     """
-    T_cam_tag, sse = tag_pose_candidates(camera, corners, tag_size)[0]
+    candidates = tag_pose_candidates(camera, corners, tag_size)
+    if not candidates:
+        # no pose solution (degenerate corners)
+        return float('nan'), float('nan')
+    T_cam_tag, sse = candidates[0]
     ray = T_cam_tag[:3, 3] / np.linalg.norm(T_cam_tag[:3, 3])
     return sse, float(abs(ray @ T_cam_tag[:3, 2]))
 
