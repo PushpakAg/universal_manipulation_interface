@@ -7,10 +7,13 @@ one frame per step.
 Per camera, the frame nearest the first step (robot0/gripper/state) is the start; the frames from it
 to the next keyframe are re-encoded (07's re-encode, umi.common.hevc_util.cut_from: libx265, no
 B-frames, full range), the rest is the original stream; frames after the episode's last step are
-dropped. Message times and every other topic stay as they are. Metadata: recording video_start
-exact; sync without camera{j}_sync_frame (every video starts at the episode start); source with
-camera{j}_source_first_frame (the old camera{j}_sync_frame) if the MCAP has no source record.
-MCAP files already exported with --exact_start are copied as they are.
+dropped. Message times and every other topic stay as they are. Metadata, one layout whichever
+export wrote the input: recording with video_start exact, the camera records; no sync record (its
+camera{j}_sync_frame is frame 0 for every video now, the clock offsets are in the message times) and
+no source record. MCAP files already exported with --exact_start keep their video (metadata as
+above). Every output is checked against its input before it is kept: the same channels, every other
+topic's messages unchanged, per camera one frame per step at the input frame's time, the frames after
+the re-encoded ones the input's.
 
 Input: an MCAP file, a folder or s3:// prefix with MCAP files below it, or a paths CSV of
 describe_mcaps.py --list_only. Output: a local folder or an s3:// prefix, with the input's task
@@ -35,7 +38,6 @@ import base64
 import concurrent.futures
 import json
 import pathlib
-import shutil
 import subprocess
 from fractions import Fraction
 import click
@@ -43,6 +45,10 @@ import numpy as np
 from mcap.reader import make_reader
 from mcap.writer import Writer, CompressionType
 from umi.common.hevc_util import cut_to_steps
+
+# not in the output: sync (camera{j}_sync_frame is frame 0 of every video after the cut; the clock
+# offsets are already in the message times), source (provenance of the newer exports only)
+DROP_RECORDS = ('sync', 'source')
 
 
 def exact_start(in_path: str, out_path: str) -> str:
@@ -59,9 +65,7 @@ def exact_start(in_path: str, out_path: str) -> str:
         messages = [(channel.id, message.log_time, message.publish_time, message.data)
             for _, channel, message in reader.iter_messages(log_time_order=True)]
     recording = metadata.get('recording', {})
-    if recording.get('video_start') == 'exact':
-        shutil.copyfile(in_path, out_path)
-        return 'already exact start, copied'
+    already_exact = recording.get('video_start') == 'exact'
 
     channels = summary.channels
     topic_id = {c.topic: i for i, c in channels.items()}
@@ -75,7 +79,7 @@ def exact_start(in_path: str, out_path: str) -> str:
     video_ids = sorted(i for i, c in channels.items() if c.topic.startswith('/cameras/') and c.topic.endswith('/video'))
     assert video_ids, f"{in_path}: no camera video"
     new_video, starts, reencoded = dict(), dict(), dict()
-    for cid in video_ids:
+    for cid in ([] if already_exact else video_ids):
         cam = channels[cid].topic.split('/')[2]
         frames = [(t, p, json.loads(d)) for c, t, p, d in messages if c == cid]
         try:
@@ -90,17 +94,9 @@ def exact_start(in_path: str, out_path: str) -> str:
     others = [m for m in messages if m[0] not in new_video]
     merged = sorted(others + [m for out in new_video.values() for m in out], key=lambda m: m[1])
 
-    sync_record = metadata.get('sync')
-    old_sync_frames = dict()
-    if sync_record is not None:
-        old_sync_frames = {k[:-len('_sync_frame')]: v for k, v in sync_record.items() if k.endswith('_sync_frame')}
-        metadata['sync'] = {k: v for k, v in sync_record.items() if not k.endswith('_sync_frame')}
-    metadata['recording'] = {**recording, 'video_start': 'exact'}
-    if 'source' not in metadata and old_sync_frames:
-        metadata['source'] = {
-            **{f'{cam}_source_first_frame': v for cam, v in old_sync_frames.items()},
-            **{f'{cam}_source_end_frame': str(int(v) + n) for cam, v in old_sync_frames.items()},
-        }
+    for name in DROP_RECORDS:
+        metadata.pop(name, None)
+    metadata['recording'] = with_exact_start(recording)
 
     with open(out_path, 'wb') as f:
         writer = Writer(f, compression=CompressionType.ZSTD)
@@ -119,9 +115,71 @@ def exact_start(in_path: str, out_path: str) -> str:
             writer.add_attachment(create_time=a.create_time, log_time=a.log_time, name=a.name,
                 media_type=a.media_type, data=a.data)
         writer.finish()
+    problems = check(messages, channels, steps, starts if not already_exact else None, out_path)
+    assert not problems, f"{in_path}: output differs from the input: {'; '.join(problems)}"
+    if already_exact:
+        return f"already exact start, video kept, metadata in the layout; checked"
     return f"{n} frames per camera from the episode start; start frame " + \
         ', '.join(f"{cam} {starts[cam]}" + (' (re-encoded to the next keyframe)' if reencoded[cam] else ' (keyframe)')
-            for cam in sorted(starts))
+            for cam in sorted(starts)) + '; checked'
+
+
+def with_exact_start(recording: dict) -> dict:
+    """
+    The recording record with video_start exact, at 07_export_mcap.py's place (before eef_frame),
+    so the keys are in the same order whichever export wrote the input.
+    """
+    keys = [k for k in recording if k != 'video_start']
+    at = keys.index('eef_frame') if 'eef_frame' in keys else len(keys)
+    keys.insert(at, 'video_start')
+    return {k: 'exact' if k == 'video_start' else recording[k] for k in keys}
+
+
+def check(messages: list, channels: dict, steps: np.ndarray, starts, out_path: str) -> list:
+    """
+    The written file against the input (messages (channel id, log time, publish time, data) and
+    channels): same topics, every non-video topic's messages unchanged, per camera one frame per
+    step at the input frame's time from its start frame, the frames from the first input keyframe
+    after the start byte-identical, the first frame decodable alone, metadata in the layout.
+    starts: camera -> start frame (None: video kept as it was). Returns the problems found.
+    """
+    import av
+    from umi.common.hevc_util import is_keyframe
+    with open(out_path, 'rb') as f:
+        reader = make_reader(f)
+        out_channels = reader.get_summary().channels
+        metadata = {m.name: dict(m.metadata) for m in reader.iter_metadata()}
+        out = [(c.topic, m.log_time, m.publish_time, m.data) for _, c, m in reader.iter_messages(log_time_order=True)]
+    problems = list()
+    topics = sorted(c.topic for c in channels.values())
+    if sorted(c.topic for c in out_channels.values()) != topics:
+        problems.append('channels differ')
+    by_topic = lambda ms: {t: [m[1:] for m in ms if m[0] == t] for t in topics}
+    before = by_topic([(channels[c].topic, t, p, d) for c, t, p, d in messages])
+    after = by_topic(out)
+    for topic in topics:
+        video = topic.startswith('/cameras/') and topic.endswith('/video')
+        if not video or starts is None:
+            if before[topic] != after[topic]:
+                problems.append(f"{topic} messages changed")
+            continue
+        cam, start = topic.split('/')[2], starts[topic.split('/')[2]]
+        src, dst = before[topic][start:start + len(steps)], after[topic]
+        if len(dst) != len(steps) or len(src) != len(steps):
+            problems.append(f"{cam}: {len(dst)} frames, {len(steps)} steps")
+            continue
+        if [m[:2] for m in src] != [m[:2] for m in dst]:
+            problems.append(f"{cam}: frame times not the input's")
+        frame = lambda m: base64.b64decode(json.loads(m[2])['data'])
+        first_key = next((i for i, m in enumerate(src) if is_keyframe(frame(m))), len(src))
+        if any(frame(a) != frame(b) for a, b in zip(src[first_key:], dst[first_key:])):
+            problems.append(f"{cam}: frames after the re-encoded start changed")
+        codec = av.CodecContext.create('hevc', 'r')
+        if len(codec.decode(av.Packet(frame(dst[0]))) + codec.decode(None)) != 1:
+            problems.append(f"{cam}: first frame does not decode alone")
+    if set(metadata) & set(DROP_RECORDS) or metadata.get('recording', {}).get('video_start') != 'exact':
+        problems.append(f"metadata not in the layout: {list(metadata)}")
+    return problems
 
 
 def s3_size(url: str):
