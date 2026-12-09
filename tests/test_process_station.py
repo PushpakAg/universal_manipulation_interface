@@ -10,10 +10,13 @@ sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__f
 
 import pathlib
 import tempfile
+import time
 import process_station
 
 # no S3 in the tests: no session finished before unless a test says so
 process_station.fetch_log = lambda url: None
+posted = list()
+process_station.put_text = lambda url, text: posted.append((url, text)) or True
 
 
 def make_session(root: pathlib.Path) -> pathlib.Path:
@@ -239,7 +242,8 @@ def test_select_jobs():
     names = lambda r: [e['name'] for e in process_station.select_jobs(entries, r)]
     assert names('1-3') == ['j1', 'j2', 'j3'] and names('4-7') == ['j4', 'j5', 'j6', 'j7']
     assert names('6-') == ['j6', 'j7'] and names('5') == ['j5']
-    for bad in ['0-2', '3-9', '5-4']:
+    assert names('2-3,6,4') == ['j2', 'j3', 'j6', 'j4'] and names('1-2,2-3') == ['j1', 'j2', 'j3']
+    for bad in ['0-2', '3-9', '5-4', '1,9']:
         try:
             process_station.select_jobs(entries, bad)
             assert False, bad
@@ -328,7 +332,55 @@ def test_skip_done():
     process_station.fetch_log = lambda url: None
 
 
+def test_status_heartbeat():
+    import json
+    import pickle
+    import jobs_status
+    with tempfile.TemporaryDirectory() as tmp:
+        s = make_session(pathlib.Path(tmp))
+        pickle.dump([{}] * 3, s.joinpath('dataset_plan.pkl').open('wb'))
+        s.joinpath('logs', '05_head_tags.log').write_text('x\ndemo_A (32 chunks):  3%| 1/32\rdemo_A (32 chunks):  50%| 16/32\r')
+
+        def fake_run(cmd, log):
+            if '07_export_mcap.py' in ' '.join(str(c) for c in cmd):
+                for k in range(3):
+                    s.joinpath('dataset_mcap', f'episode_{k:06d}.mcap').write_bytes(b'm')
+            return 0, ['3 episodes, 90.0s of 120.0s used (75%)'] if 'plan' in ' '.join(str(c) for c in cmd) else []
+        process_station.run = fake_run
+        process_station.s3_sizes = lambda url: {f'episode_{k:06d}.mcap': 1 for k in range(3)}
+        posted.clear()
+        job = {'name': 'station1_2026-11-24', 'sessions': tmp, 'config': 'c.yaml', 'on_s3': False, 'root': s.parent,
+            'names': ['task01'], 'upload': 's3://b/up'}
+        assert process_station.process(job, False, True, False, None, start_from='plan')[0][1] == 'ok'
+        states = [json.loads(t) for u, t in posted]
+        assert all(u == 's3://b/up/task01/logs/status.json' for u, _ in posted), posted
+        assert states[0]['state'] == 'running' and states[-1]['state'] == 'done', [x['state'] for x in states]
+        assert any(x['step'].startswith('mcap episodes 0-2') for x in states), [x['step'] for x in states]
+        assert states[0]['log'] == '05_head_tags.log' and states[0]['progress'].endswith('16/32'), states[0]
+        assert '3 episodes, 90.0s' in states[-1]['yield'], states[-1]
+        # jobs_status: done from the status; running, stopped, the old log formats, waiting
+        now = time.time()
+        files = {'s3://b/up/task01/logs/status.json': posted[-1][1],
+            's3://b/up/task02/logs/status.json': json.dumps(dict(states[0], updated=now - 60)),
+            's3://b/up/task03/logs/status.json': json.dumps(dict(states[0], updated=now - 3600)),
+            's3://b/up/task04/logs/process_station.log': '\n===== t =====\n12 episodes, 300.0s of 600.0s used (50%)\ncleanup: deleted 1 videos\n',
+            's3://b/up/task05/logs/process_station.log': '\n===== t =====\nAssertionError: 01_extract_gopro_imu.py failed, see x.log\n',
+            's3://b/up/task06/logs/process_station.log': '\n===== t =====\n$ aws s3 sync\n'}
+        process_station.fetch_log = lambda url: files.get(url)
+        entries = [{'name': 'station1_2026-11-24', 'sessions': 's3://b/s', 'upload': 's3://b/up',
+            'tasks': [f'task0{k}' for k in range(1, 8)]}]
+        rows = {r['task']: r for r in jobs_status.collect(entries, [2], stale_min=10)}
+        got = {t: r['state'] for t, r in rows.items()}
+        assert got == {'task01': 'done', 'task02': 'running', 'task03': 'STOPPED', 'task04': 'done', 'task05': 'failed',
+            'task06': 'interrupted', 'task07': 'waiting'}, got
+        assert rows['task01']['yield_'] == (3, 90.0) and rows['task04']['yield_'] == (12, 300.0), rows
+        text = jobs_status.report(list(rows.values()))
+        assert '2 done' in text and '15 episodes, 0.11 h' in text and 'STOPPED' in text, text
+        process_station.fetch_log = lambda url: None
+
+
 if __name__ == '__main__':
+    test_status_heartbeat()
     test_skip_done()
     test_intermediate_upload()
     test_select_jobs()

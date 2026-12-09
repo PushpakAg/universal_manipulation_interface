@@ -404,6 +404,12 @@ Sessions that finished before are skipped (summary: `done before`): the last run
 `<upload>/<session>/logs/process_station.log` on S3 (the local log without `--upload`) ended with
 `session done` (or the cleanup after a verified upload). So after an interruption the same command
 (also `--jobs ... --job_range 2-3`) goes on with the first unfinished session; `--redo` runs them again.
+`--job_range` also takes a list (`2-3,9,11-12`), to spread one jobs file evenly over several boxes.
+Progress of all boxes, from S3 (each running session writes `<upload>/<session>/logs/status.json`
+every minute: box, step, the newest pipeline log's last line):
+`python scripts_tag_tracking/jobs_status.py --jobs <jobs yaml> [--watch 60]`; a session shown as
+`STOPPED` is not updated any more (its run ended, e.g. the terminal was closed): run the same command
+on that box again.
 Disk: a session on S3 is downloaded only if the free disk holds it plus `--spare_gb` (5 GB:
 processing outputs, one MCAP batch); otherwise it is skipped before downloading (summary:
 `skipped`, enlarge the disk). Session sizes: 10-25 GB (station3 task01: 23.5 GB), so give the
