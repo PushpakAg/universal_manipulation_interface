@@ -271,9 +271,22 @@ def main(locations, list_file, output, in_place, per_robot_tcp, dry_run, jobs, w
         os.makedirs(os.path.expanduser(workdir), exist_ok=True)
         workdir = os.path.expanduser(workdir)
     tasks = list()
-    for location in locations:
-        for path, size in list_files(location):
-            tasks.append((path, size, destination(path, location, output or '', in_place)))
+    if list_file:
+        # sizes from one listing per folder (not one request per file)
+        folders = collections.defaultdict(list)
+        for path in locations:
+            folders[os.path.dirname(path)].append(path)
+        sizes = dict()
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            for found in pool.map(list_files, folders):
+                sizes.update(found)
+        missing = [p for p in locations if p not in sizes]
+        assert not missing, f"{len(missing)} listed files not found, e.g. {missing[:3]}"
+        tasks = [(p, sizes[p], destination(p, p, output or '', in_place)) for p in locations]
+    else:
+        for location in locations:
+            for path, size in list_files(location):
+                tasks.append((path, size, destination(path, location, output or '', in_place)))
     print(f"{len(tasks)} MCAP files", flush=True)
     counts, failed = collections.Counter(), list()
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
