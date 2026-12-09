@@ -19,6 +19,7 @@ python scripts_tag_tracking/normalize_mcap.py s3://bucket/umi_data/industrial_da
     -o s3://bucket/umi_data/normalized_check          # rewritten files to another prefix (same layout below it)
 python scripts_tag_tracking/normalize_mcap.py s3://bucket/umi_data/industrial_data --in_place -j 4
 python scripts_tag_tracking/normalize_mcap.py episode_000000.mcap -o /tmp/out     # local files
+python scripts_tag_tracking/normalize_mcap.py --list sheet.csv --in_place        # the .mcap URIs in a CSV / text file
 """
 # %%
 import sys
@@ -29,7 +30,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # %%
 import collections
 import concurrent.futures
+import csv
 import hashlib
+import re
 import pathlib
 import shutil
 import tempfile
@@ -188,6 +191,20 @@ def list_files(location: str) -> list:
     return [(str(f), f.stat().st_size) for f in files]
 
 
+def listed(path: str) -> list:
+    """
+    The .mcap URIs / paths in a CSV or text file (any column), each once, in file order.
+    """
+    found = list()
+    with open(os.path.expanduser(path), newline='') as f:
+        for row in csv.reader(f):
+            for cell in row:
+                for m in re.findall(r'\S+\.mcap\b', cell):
+                    if m not in found:
+                        found.append(m)
+    return found
+
+
 def destination(path: str, root: str, output, in_place: bool) -> str:
     if in_place:
         return path
@@ -234,7 +251,8 @@ def process_file(path: str, size: int, dest: str, per_robot_tcp: bool, dry_run: 
 
 
 @click.command()
-@click.argument('locations', nargs=-1, required=True)
+@click.argument('locations', nargs=-1)
+@click.option('--list', 'list_file', default=None, help='CSV / text file with the .mcap URIs (any column) instead of LOCATIONS')
 @click.option('-o', '--output', default=None, help='Write the rewritten files here (local or s3://), the layout below LOCATION kept')
 @click.option('--in_place', is_flag=True, default=False, help='Replace the files (after the check)')
 @click.option('--per_robot_tcp', is_flag=True, default=False,
@@ -242,8 +260,13 @@ def process_file(path: str, size: int, dest: str, per_robot_tcp: bool, dry_run: 
 @click.option('--dry_run', is_flag=True, default=False, help='Only list what would change')
 @click.option('-j', '--jobs', type=int, default=4, help='Files at the same time')
 @click.option('-w', '--workdir', default=None, help='Local folder for the temporary copies (two per file at a time)')
-def main(locations, output, in_place, per_robot_tcp, dry_run, jobs, workdir):
+def main(locations, list_file, output, in_place, per_robot_tcp, dry_run, jobs, workdir):
     assert dry_run or bool(output) != in_place, '-o OUTPUT or --in_place (or --dry_run)'
+    assert bool(locations) != bool(list_file), 'LOCATIONS or --list'
+    assert not (list_file and output), '--list: --in_place or --dry_run (no common folder for -o)'
+    if list_file:
+        locations = listed(list_file)
+        print(f"{len(locations)} MCAP files listed in {list_file}", flush=True)
     if workdir:
         os.makedirs(os.path.expanduser(workdir), exist_ok=True)
         workdir = os.path.expanduser(workdir)
