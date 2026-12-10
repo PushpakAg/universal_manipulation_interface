@@ -113,6 +113,8 @@ def main(videos, readout_ms, coarse_sec, json_path):
         print(f"   problem: {q}")
 
     if json_path:
+        json_path = os.path.expanduser(json_path)
+        os.makedirs(os.path.dirname(os.path.abspath(json_path)), exist_ok=True)
         json.dump({'videos': results, 'episodes': episodes, 'problems': problems},
             open(json_path, 'w'), indent=1, default=float)
         print(f"\nwritten {json_path}")
