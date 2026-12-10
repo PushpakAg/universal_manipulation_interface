@@ -57,3 +57,6 @@ dependencies:
     - robosuite @ https://github.com/cheng-chi/robosuite/archive/3f2c3116f1c0a1916e94bfa28da4d055927d1ab3.tar.gz
     # implicitly depend on conda package exiftool
     - PyExifTool==0.5
+    # QR slate decoder (scripts_tag_tracking/00q_decode_slate.py); without it OpenCV >= 4.8 is needed;
+    # 2.2.0: the last release for Python 3.9 (3.x needs >= 3.10)
+    - zxing-cpp==2.2.0
