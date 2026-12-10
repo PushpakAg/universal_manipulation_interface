@@ -73,7 +73,23 @@ def test_inconsistent_metadata():
     raise AssertionError("timecode 7.5 min off a 15 min offset must be rejected")
 
 
+def test_drop_frame():
+    # SMPTE drop frame (';'): frame numbers 0, 1 (29.97) / 0-3 (59.94) skipped each minute
+    # except every tenth, so the timecode stays on wall-clock time
+    ntsc_30 = Fraction(30000, 1001)
+    assert timecode_to_seconds('00:10:00;00', ntsc_30) == Fraction(17982 * 1001, 30000)   # 599.9994 s
+    assert timecode_to_seconds('00:10:00;00', NTSC_60) == Fraction(35964 * 1001, 60000)
+    assert abs(float(timecode_to_seconds('00:10:00;00', ntsc_30)) - 600) < 1 / 29.97     # within a frame
+    assert timecode_to_seconds('00:01:00;02', ntsc_30) == Fraction(1800 * 1001, 30000)
+    # the GoPro head file of the 2026-12-10 QR test (1080p 29.97 drop frame): wall-clock time within
+    # drop frame's drift (3.6 ms per hour since midnight, here ~70 ms); it reads instead of failing on ';'
+    assert abs(float(timecode_to_seconds('14:04:09;07', ntsc_30)) - (14 * 3600 + 4 * 60 + 9 + 7 / 29.97)) < 0.1
+    # non-drop unchanged
+    assert timecode_to_seconds('00:10:00:00', NTSC_60) == Fraction(36000 * 1001, 60000)
+
+
 if __name__ == '__main__':
+    test_drop_frame()
     test_recorded_head_video()
     test_time_zones()
     test_day_wrap()

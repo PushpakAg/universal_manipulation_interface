@@ -8,17 +8,26 @@ def timecode_to_seconds(
         timecode: str, frame_rate: Union[int, float, Fraction]
         ) -> Union[float, Fraction]:
     """
-    Convert non-skip frame timecode into seconds since midnight
+    Convert a timecode into seconds since midnight: HH:MM:SS:FF non-drop frame, or
+    HH:MM:SS;FF (';' or '.' before the frames) drop frame (SMPTE: at 29.97 fps frame
+    numbers 0 and 1 are skipped at the start of every minute except every tenth minute,
+    at 59.94 fps 0-3), as GoPro writes in 29.97 / 59.94 fps modes set to drop frame.
     """
     # calculate whole frame rate
     # 29.97 -> 30, 59.94 -> 60
     int_frame_rate = round(frame_rate)
 
     # parse timecode string
-    h, m, s, f = [int(x) for x in timecode.split(':')]
+    drop_frame = ';' in timecode or '.' in timecode
+    h, m, s, f = [int(x) for x in timecode.replace(';', ':').replace('.', ':').split(':')]
 
     # calculate frames assuming whole frame rate (i.e. non-drop frame)
     frames = (3600 * h + 60 * m + s) * int_frame_rate + f
+    if drop_frame:
+        # frame numbers skipped up to this timecode
+        dropped = round(int_frame_rate / 15)    # 2 at 30, 4 at 60
+        minutes = 60 * h + m
+        frames -= dropped * (minutes - minutes // 10)
 
     # convert to seconds
     seconds = frames / frame_rate
