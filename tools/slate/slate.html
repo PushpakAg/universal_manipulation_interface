@@ -6,6 +6,8 @@
 <title>QR slate</title>
 <!-- Station QR slate: clock QR (left) + separator QR (right). Contract:
      docs/qr_slate_spec.md. Offline: open from file://, no network.
+     Opened without settings (double click): a setup screen (station, tasks; the last values
+     remembered), Start -> full screen. Or settings in the URL, started at once:
      URL: slate.html?station=S4&tasks=pour,fold,stack[&k=7][&fps=60000/1001][&module=20][&hold=10]
      k: refreshes per clock code; default: chosen from the measured refresh rate
      and the camera fps (SlateLogic.chooseK)
@@ -33,6 +35,19 @@
     font-size: 1.6vh; display: none; white-space: nowrap; overflow: hidden; }
   #msg { position: fixed; top: 0.6vh; right: 0.6vw; color: #ff8080; font-size: 1.6vh; }
   #error { display: none; color: #ff6b6b; font-size: 3vh; padding: 4vh; white-space: pre-wrap; }
+  #setup { display: none; position: fixed; inset: 0; cursor: default; align-items: center;
+    justify-content: center; background: #101010; }
+  #setup form { width: min(640px, 90vw); display: flex; flex-direction: column; gap: 14px;
+    font-size: 20px; }
+  #setup h1 { margin: 0 0 6px 0; font-size: 34px; }
+  #setup label { color: #bbb; font-size: 17px; }
+  #setup input, #setup textarea { font: inherit; padding: 10px 12px; border-radius: 8px;
+    border: 1px solid #555; background: #1c1c1c; color: #eee; }
+  #setup textarea { height: 9em; resize: vertical; }
+  #setup button { font: inherit; font-size: 26px; font-weight: 700; padding: 14px; border: 0;
+    border-radius: 10px; background: #1e9e3a; color: #fff; cursor: pointer; margin-top: 6px; }
+  #setup .hint { color: #888; font-size: 15px; line-height: 1.4; }
+  #setuperr { color: #ff6b6b; font-size: 17px; min-height: 1.2em; }
   .IDLE { background: #555; } .REC { background: #1e9e3a; }
   .DONE { background: #1f5fc4; } .DISCARD { background: #c42121; }
 </style>
@@ -50,6 +65,20 @@
   <div id="info"></div>
   <div id="error"></div>
 </div>
+<div id="setup">
+  <form id="setupform" autocomplete="off">
+    <h1>QR slate</h1>
+    <label for="station">Station</label>
+    <input id="station" maxlength="8" placeholder="S1">
+    <label for="tasks">Tasks, one per line, in order (optional)</label>
+    <textarea id="tasks" placeholder="pour water&#10;fold towel"></textarea>
+    <div id="setuperr"></div>
+    <button type="submit">Start</button>
+    <div class="hint">Start goes full screen. Space: start / end an episode &middot; Esc: cancel &middot;
+      D: discard the last &middot; 0-9 or arrows: pick the task &middot; F: full screen.
+      To change station or tasks, reload the page (F5).</div>
+  </form>
+</div>
 <div id="warn"></div>
 <div id="syncwarn"></div>
 <div id="msg"></div>
@@ -59,21 +88,53 @@
 (function () {
   'use strict';
   var L = window.SlateLogic;
+  var $ = function (id) { return document.getElementById(id); };
+  var SETUP_KEY = 'umi-qr-slate-setup';     // last station / tasks of the setup screen
+
+  if (/[?&]station=/i.test(location.search)) {
+    // settings in the URL: start at once
+    var urlParams = L.parseParams(location.search);
+    if (urlParams.errors.length) {
+      // Refuse to run with a bad station / k: a wrong STATION in the video is worse than no slate.
+      $('stage').style.display = 'none'; $('banner').style.display = 'none';
+      $('error').style.display = 'block';
+      $('error').textContent = 'QR slate: bad URL parameters\n\n' + urlParams.errors.join('\n') +
+        '\n\nexample: slate.html?station=S4&tasks=pour,fold,stack';
+    } else run(urlParams);
+  } else setup();
+
+  // Setup screen (page opened without settings): station and tasks, the last values remembered;
+  // Start (a click, so the page may go full screen) starts the slate.
+  function setup() {
+    var saved = {};
+    try { saved = JSON.parse(localStorage.getItem(SETUP_KEY) || '{}'); } catch (e) { saved = {}; }
+    $('root').style.display = 'none';
+    $('setup').style.display = 'flex';
+    $('station').value = saved.station || 'S1';
+    $('tasks').value = (saved.tasks || []).join('\n');
+    $('station').focus();
+    $('setupform').addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var tasks = $('tasks').value.split('\n').map(function (t) { return t.replace(/,/g, ' ').replace(/\s+/g, ' ').trim(); })
+        .filter(function (t) { return t; });
+      var station = $('station').value.trim();
+      var p = L.parseParams('?station=' + encodeURIComponent(station) +
+        (tasks.length ? '&tasks=' + encodeURIComponent(tasks.join(',')) : ''));
+      if (p.errors.length) { $('setuperr').textContent = p.errors.join('; '); return; }
+      try { localStorage.setItem(SETUP_KEY, JSON.stringify({ station: p.station, tasks: tasks })); } catch (e) {}
+      $('setup').style.display = 'none';
+      $('root').style.display = '';
+      var el = document.documentElement;
+      if (el.requestFullscreen) el.requestFullscreen().catch(function () {});
+      run(p);
+    });
+  }
+
+  function run(params) {
   var STATUS_COLOR = { IDLE: '#888888', REC: '#1e9e3a', DONE: '#1f5fc4', DISCARD: '#c42121' };
   var QUIET = 4;          // quiet zone, modules (each side of each QR)
   var EXTRA_GAP = 2;      // modules between the two boxes, on top of the 2 x 4 quiet zones
   var EC = 'M';
-
-  var params = L.parseParams(location.search);
-  var $ = function (id) { return document.getElementById(id); };
-  if (params.errors.length) {
-    // Refuse to run with a bad station / k: a wrong STATION in the video is worse than no slate.
-    $('stage').style.display = 'none'; $('banner').style.display = 'none';
-    $('error').style.display = 'block';
-    $('error').textContent = 'QR slate: bad URL parameters\n\n' + params.errors.join('\n') +
-      '\n\nexample: slate.html?station=S4&tasks=pour,fold,stack';
-    return;
-  }
 
   var SID = L.makeSid();              // one page load = one slate session
   var STATION = params.station;
@@ -391,6 +452,7 @@
   layout();
   renderSeparator();
   requestAnimationFrame(frame);
+  }
 })();
 </script>
 </body>

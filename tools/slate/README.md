@@ -13,22 +13,31 @@ and the key / state machine are specified in `docs/qr_slate_spec.md`.
 
 ## Open it
 
-Offline, no server, no network: open the file directly in Chrome / Chromium (Firefox works too).
+**One file: `QR_slate.html`.** Copy it to the station computer (USB stick, chat, email) and
+double-click it. It opens in the browser (Chrome recommended; Firefox works), offline, with no
+install and no server:
 
-    google-chrome --kiosk "file:///path/to/universal_manipulation_interface/tools/slate/slate.html?station=S4&tasks=pour%20water,fold%20towel"
+1. type the station (e.g. `S1`) and the tasks, one per line, in order (optional; the last
+   values are remembered);
+2. click **Start**: the page goes full screen and shows the two QR codes.
 
-or open the URL normally and press `F` for full screen. Then:
+To change station or tasks, reload the page (F5). Reloading starts a new slate session (new
+SID, new clock origin): fine between recordings, not during one (while REC the browser asks).
 
-- disable screen sleep / screensaver / auto-lock for the session (the page also asks for a
-  screen wake lock where the browser supports it, but do not rely on it);
+On the station computer, once:
+
+- disable screen sleep / screensaver / auto-lock (the page also asks for a screen wake lock
+  where the browser supports it, but do not rely on it);
 - brightness: high enough that the white is clearly white in the camera image, not so high
   that the QR blooms; turn off auto-brightness / night light / "true tone";
 - close other heavy programs: a warning appears top left when frames are dropped
-  (a refresh interval > 1.5x the median); one at load or after switching windows is harmless;
-- click into the page once so that it has keyboard focus (and so audio is allowed).
+  (a refresh interval > 1.5x the median); one at load or after switching windows is harmless.
 
-Reloading the page starts a new slate session (new SID, new clock origin). That is fine
-between episodes; while REC the browser asks before reloading.
+`QR_slate.html` is generated from `slate.html`, `slate_logic.js` and `qrcode.js`
+(`python tools/slate/build_standalone.py` after changing them; `tests/test_slate_standalone.py`
+fails while it is out of date). `slate.html` itself works the same with the two `.js` files
+next to it. Settings can also be given in the URL, which starts the slate at once without the
+setup screen (`slate.html?station=S4&tasks=pour%20water,fold%20towel`, see below).
 
 ## URL parameters
 
@@ -129,6 +138,8 @@ Recommended: a **144 Hz** monitor (165 Hz is as good; 75 Hz is a budget option).
 
 ## Files
 
+- `QR_slate.html`: the one-file slate to copy to station computers (generated, see above)
+- `build_standalone.py`: writes `QR_slate.html`
 - `slate.html`: the page (canvas rendering, rAF clock loop, layout, keys, beep)
 - `slate_logic.js`: payload encoding, SID, URL parameters, key / state machine, refresh
   rate estimate and automatic K (browser + Node)
