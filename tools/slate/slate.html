@@ -48,6 +48,9 @@
     border-radius: 10px; background: #1e9e3a; color: #fff; cursor: pointer; margin-top: 6px; }
   #setup .hint { color: #888; font-size: 15px; line-height: 1.4; }
   #setuperr { color: #ff6b6b; font-size: 17px; min-height: 1.2em; }
+  #setup button.secondary { font-size: 18px; font-weight: 600; padding: 10px; background: #333;
+    margin-top: 0; }
+  #pedalstatus { color: #9ad; font-size: 16px; min-height: 1.2em; }
   .IDLE { background: #555; } .REC { background: #1e9e3a; }
   .DONE { background: #1f5fc4; } .DISCARD { background: #c42121; }
 </style>
@@ -72,10 +75,13 @@
     <input id="station" maxlength="8" placeholder="S1">
     <label for="tasks">Tasks, one per line, in order (optional)</label>
     <textarea id="tasks" placeholder="pour water&#10;fold towel"></textarea>
+    <button type="button" class="secondary" id="pedalbtn">Connect foot pedal</button>
+    <div id="pedalstatus"></div>
     <div id="setuperr"></div>
     <button type="submit">Start</button>
     <div class="hint">Start goes full screen. Space: start / end an episode &middot; Esc: cancel &middot;
       D: discard the last &middot; 0-9 or arrows: pick the task &middot; F: full screen.
+      Foot pedal: middle = start / end, left = cancel, right = discard (P connects it later).
       To change station or tasks, reload the page (F5).</div>
   </form>
 </div>
@@ -90,6 +96,61 @@
   var L = window.SlateLogic;
   var $ = function (id) { return document.getElementById(id); };
   var SETUP_KEY = 'umi-qr-slate-setup';     // last station / tasks of the setup screen
+
+  // ---- foot pedal (WebHID) -----------------------------------------------------
+  // A pedal going down acts as its key (SlateLogic.pedalKeys: middle Space, left Esc,
+  // right D), through the same handler as the keyboard once the slate runs. Chrome asks
+  // once which device to allow (Connect foot pedal / P); later visits and replugging
+  // reconnect by themselves.
+  var pedal = { device: null, prev: 0,
+    text: navigator.hid ? 'no foot pedal connected' : 'foot pedal: this browser has no WebHID, use Chrome' };
+  var pedalHandler = null;            // run(): applies a slate key event
+  var pedalUi = null;                 // run(): refreshes the info line
+  function isPedal(d) {
+    return L.PEDAL_FILTERS.some(function (f) { return d.vendorId === f.vendorId && d.productId === f.productId; });
+  }
+  function pedalText(t) {
+    pedal.text = t;
+    $('pedalstatus').textContent = t;
+    if (pedalUi) pedalUi();
+  }
+  function onPedalReport(e) {
+    var bytes = new Uint8Array(e.data.buffer, e.data.byteOffset, e.data.byteLength);
+    var mask = L.pedalMask(bytes), keys = L.pedalKeys(pedal.prev, mask);
+    pedal.prev = mask;
+    // the report's event time: same clock as performance.now() / the rAF taus
+    var now = performance.now(), t = e.timeStamp > 0 && e.timeStamp <= now ? e.timeStamp : now;
+    if (pedalHandler) keys.forEach(function (k) { pedalHandler(k, t); });
+  }
+  function openPedal(dev) {
+    return (dev.opened ? Promise.resolve() : dev.open()).then(function () {
+      if (!dev.__slateListening) { dev.addEventListener('inputreport', onPedalReport); dev.__slateListening = true; }
+      pedal.device = dev; pedal.prev = 0;
+      pedalText('foot pedal connected: middle = start / end, left = cancel, right = discard');
+    }).catch(function (e) {
+      pedalText('foot pedal found but it cannot be opened (' + (e && e.name || e) + ')' +
+        (/Linux/i.test(navigator.userAgent) ? ': on Linux it must be allowed once (tools/slate/README.md, Foot pedal)' : ''));
+    });
+  }
+  function connectPedal() {          // needs a click or key press (browser rule)
+    if (!navigator.hid) { pedalText(pedal.text); return; }
+    navigator.hid.requestDevice({ filters: L.PEDAL_FILTERS }).then(function (devs) {
+      if (devs.length) openPedal(devs[0]);
+      else if (!pedal.device) pedalText('no foot pedal chosen');
+    }).catch(function (e) { pedalText('foot pedal: ' + (e && e.message || e)); });
+  }
+  $('pedalstatus').textContent = pedal.text;
+  $('pedalbtn').addEventListener('click', connectPedal);
+  if (navigator.hid) {
+    navigator.hid.getDevices().then(function (devs) {
+      var d = devs.filter(isPedal)[0];
+      if (d) openPedal(d);
+    }).catch(function () {});
+    navigator.hid.addEventListener('connect', function (e) { if (isPedal(e.device)) openPedal(e.device); });
+    navigator.hid.addEventListener('disconnect', function (e) {
+      if (e.device === pedal.device) { pedal.device = null; pedalText('foot pedal unplugged: plug it back in, it reconnects'); }
+    });
+  }
 
   if (/[?&]station=/i.test(location.search)) {
     // settings in the URL: start at once
@@ -306,7 +367,8 @@
     $('info').innerHTML = 'station <b>' + STATION + '</b> &middot; session <b>' + SID + '</b> &middot; ' +
       (syncInfo ? 'clock K=' + K + (params.k ? '' : ' (auto)') + ', ' + syncInfo.codesPerSec.toFixed(1) +
         ' codes/s' : 'clock K=' + K + ', measuring refresh') + (hz ? ' @ ' + hz : '') + ' &middot; ' +
-      (params.hold ? 'episode QR ' + params.hold + ' s after a key' : 'episode QR always') + ' &middot; ' + keys;
+      (params.hold ? 'episode QR ' + params.hold + ' s after a key' : 'episode QR always') + ' &middot; ' + keys +
+      ' &middot; ' + (pedal.device ? 'foot pedal on' : 'P: connect foot pedal');
   }
 
   // ---- clock: rAF loop ------------------------------------------------------
@@ -407,18 +469,27 @@
       else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen();
       return;
     }
-    var r = L.handleKey(state, ev, t);
+    if ((ev.key === 'p' || ev.key === 'P') && !ev.repeat) { connectPedal(); return; }
+    var r = applyKey(ev, t);
     if (r.action !== null) ev.preventDefault();
+  });
+  // a slate key event (keyboard, or a pedal going down) at time t (ms, rAF clock)
+  function applyKey(ev, t) {
+    var r = L.handleKey(state, ev, t);
     if (!r.accepted) {
-      if (r.action !== null && r.reason !== 'auto-repeat') flash('ignored: ' + r.reason);
-      return;
+      if (r.action !== null && r.reason !== 'auto-repeat') flash((ev.pedal ? 'pedal ' : '') + 'ignored: ' + r.reason);
+      return r;
     }
     state = r.state;
     var tone = { space: state.status === 'REC' ? 1320 : 880, esc: 330, discard: 330 }[r.action] || 1760;
     beep(tone, r.action.indexOf('digit') === 0 || r.action === 'left' || r.action === 'right' ? 40 : 90);
     renderSeparator();
     renderElapsed(t);
-  });
+    return r;
+  }
+  pedalHandler = applyKey;
+  pedalUi = function () { renderInfo(); fitText(); };
+  beep(1, 1);       // the audio context, while the Start click still counts as a user action
   window.addEventListener('beforeunload', function (ev) {
     if (state.status === 'REC') { ev.preventDefault(); ev.returnValue = ''; }
   });
@@ -447,6 +518,8 @@
     get sepPayload() { return sepPayload; },
     get sepShown() { return sepShown; },
     get modulePx() { return modulePx; },
+    get pedal() { return { connected: !!pedal.device, text: pedal.text }; },
+    pedalReport: function (bytes) { onPedalReport({ data: new DataView(new Uint8Array(bytes).buffer), timeStamp: 0 }); },
   };
 
   layout();

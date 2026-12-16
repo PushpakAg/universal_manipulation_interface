@@ -374,6 +374,31 @@
       Math.round(info.coverageSec) + ' s of clock in view per camera; ' + advice;
   }
 
+  // ---- foot pedal (WebHID) ------------------------------------------------------
+  // VEC Infinity USB foot pedal (PI Engineering, 05f3:00ff): three pedals, each input
+  // report a bitmask of the pedals held down (left 1, middle 2, right 4) in its first
+  // byte(s). A pedal going down acts as a key: middle = Space (start / end the episode),
+  // left = Esc (cancel a running episode), right = D (discard the last episode).
+  var PEDAL_FILTERS = [{ vendorId: 0x05f3, productId: 0x00ff }];
+  var PEDAL_KEYS = [{ bit: 2, key: ' ', name: 'middle' }, { bit: 1, key: 'Escape', name: 'left' },
+    { bit: 4, key: 'd', name: 'right' }];
+
+  // Bitmask of the pedals held down from one input report's bytes (Uint8Array or array).
+  function pedalMask(bytes) {
+    var m = 0;
+    for (var i = 0; i < Math.min(bytes.length, 4); i++) m |= (bytes[i] & 0xff) << (8 * i);
+    return m >>> 0;
+  }
+
+  // Slate key events ({key, code, repeat}) for the pedals that went down between two
+  // reports (prev -> mask); releases and pedals held down give none.
+  function pedalKeys(prevMask, mask) {
+    var down = mask & ~prevMask;
+    return PEDAL_KEYS.filter(function (p) { return down & p.bit; }).map(function (p) {
+      return { key: p.key, code: p.key === ' ' ? 'Space' : '', repeat: false, pedal: p.name };
+    });
+  }
+
   var api = {
     STATUSES: STATUSES, STATION_RE: STATION_RE, SID_RE: SID_RE, ALNUM_RE: ALNUM_RE,
     CLOCK_RE: CLOCK_RE, SEPARATOR_RE: SEPARATOR_RE, DEBOUNCE_MS: DEBOUNCE_MS,
@@ -385,6 +410,7 @@
     CAMERA_FPS: CAMERA_FPS, K_MIN_FRAMES: K_MIN_FRAMES, K_MAX_FRAMES: K_MAX_FRAMES,
     POOR_COVERAGE_SEC: POOR_COVERAGE_SEC, estimateRefreshHz: estimateRefreshHz,
     coverageTime: coverageTime, chooseK: chooseK, describeK: describeK, syncWarning: syncWarning,
+    PEDAL_FILTERS: PEDAL_FILTERS, PEDAL_KEYS: PEDAL_KEYS, pedalMask: pedalMask, pedalKeys: pedalKeys,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.SlateLogic = api;

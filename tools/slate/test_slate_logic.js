@@ -418,5 +418,40 @@ test('median', function () {
   assert.ok(isNaN(L.median([])));
 });
 
+// --- foot pedal ---------------------------------------------------------------
+
+test('pedalMask: bitmask of the pedals held down', function () {
+  assert.strictEqual(L.pedalMask(new Uint8Array([0, 0])), 0);
+  assert.strictEqual(L.pedalMask(new Uint8Array([2, 0])), 2);      // middle
+  assert.strictEqual(L.pedalMask(new Uint8Array([5, 0])), 5);      // left + right
+  assert.strictEqual(L.pedalMask([0, 1]), 256);
+});
+
+test('pedalKeys: a pedal going down is one key, release and hold none', function () {
+  assert.deepStrictEqual(L.pedalKeys(0, 2).map(function (k) { return k.key; }), [' ']);
+  assert.deepStrictEqual(L.pedalKeys(2, 2), []);                    // held
+  assert.deepStrictEqual(L.pedalKeys(2, 0), []);                    // released
+  assert.deepStrictEqual(L.pedalKeys(0, 1).map(function (k) { return k.key; }), ['Escape']);
+  assert.deepStrictEqual(L.pedalKeys(0, 4).map(function (k) { return k.key; }), ['d']);
+  assert.deepStrictEqual(L.pedalKeys(2, 6).map(function (k) { return k.pedal; }), ['right']);
+  assert.ok(L.PEDAL_FILTERS[0].vendorId === 0x05f3 && L.PEDAL_FILTERS[0].productId === 0x00ff);
+});
+
+test('pedal drives an episode: middle start, middle end, right discard', function () {
+  var s = L.createState(2), prev = 0, t = 1000;
+  function press(mask) {
+    L.pedalKeys(prev, mask).forEach(function (ev) { s = L.handleKey(s, ev, t).state; });
+    prev = mask; t += 700;
+  }
+  press(2); press(0);                 // middle down, up
+  assert.strictEqual(s.status, 'REC');
+  press(2); press(0);
+  assert.strictEqual(s.status, 'DONE');
+  press(4); press(0);                 // right: discard the last
+  assert.strictEqual(s.status, 'DISCARD');
+  press(2); press(0); press(1);       // start, then left: cancel
+  assert.strictEqual(s.status, 'DISCARD'); assert.strictEqual(s.episode, 2);
+});
+
 console.log('\n' + nPass + ' passed, ' + nFail + ' failed');
 process.exit(nFail ? 1 : 0);

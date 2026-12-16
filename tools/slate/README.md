@@ -39,6 +39,27 @@ fails while it is out of date). `slate.html` itself works the same with the two 
 next to it. Settings can also be given in the URL, which starts the slate at once without the
 setup screen (`slate.html?station=S4&tasks=pour%20water,fold%20towel`, see below).
 
+## Foot pedal
+
+A VEC Infinity USB foot pedal (PI Engineering, USB 05f3:00ff, three pedals) works instead of
+the keys, hands-free: **middle = Space** (start / end the episode), **left = Esc** (cancel a
+running episode), **right = D** (discard the last episode). Task selection stays on the keyboard.
+Chrome or Edge (WebHID); Firefox and Safari have no WebHID.
+
+- On the setup screen click **Connect foot pedal** and pick the pedal in Chrome's list (once
+  per computer). Later the page reconnects by itself, also when the pedal is replugged; while
+  the slate runs, **P** connects it. The info line shows `foot pedal on`.
+- A pedal held down is one press; releasing does nothing. The same 0.5 s rule as the keys
+  applies, and the pedal beeps like the keys.
+
+Windows and macOS: nothing to set up. **Linux: allow the pedal once** (the browser may not
+open it otherwise: `cannot be opened (NotAllowedError)` / `SecurityError` on the setup screen):
+
+    echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="05f3", ATTRS{idProduct}=="00ff", MODE="0660", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/60-vec-footpedal.rules
+    sudo udevadm control --reload-rules && sudo udevadm trigger
+
+then unplug and replug the pedal.
+
 ## URL parameters
 
 | parameter | default | meaning |
