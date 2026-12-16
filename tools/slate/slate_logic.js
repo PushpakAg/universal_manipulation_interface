@@ -247,6 +247,8 @@
       sel = parseInt(action.slice(5), 10);
       if (sel > n) return no('no task ' + sel);
     }
+    // foot pedal (no keyboard): steps over 0 (no task), tasks 1..n only
+    if (ev.pedal && sel === 0) sel = action === 'left' ? n : 1;
     if (sel === state.selected) return no('task already selected');
     return yes(copy(state, { selected: sel }));
   }
@@ -377,11 +379,15 @@
   // ---- foot pedal (WebHID) ------------------------------------------------------
   // VEC Infinity USB foot pedal (PI Engineering, 05f3:00ff): three pedals, each input
   // report a bitmask of the pedals held down (left 1, middle 2, right 4) in its first
-  // byte(s). A pedal going down acts as a key: middle = Space (start / end the episode),
-  // left = Esc (cancel a running episode), right = D (discard the last episode).
+  // byte(s). Hands-free, no keyboard:
+  //   middle down                      Space: start / end the episode (on the press, so
+  //                                    TS / TE are the press time)
+  //   left / right tapped (< hold)     previous / next task (ArrowLeft / ArrowRight; not while REC)
+  //   left or right held PEDAL_HOLD_MS cancel the running episode (Esc) while REC, else
+  //                                    discard the last episode (D); a tap never discards
   var PEDAL_FILTERS = [{ vendorId: 0x05f3, productId: 0x00ff }];
-  var PEDAL_KEYS = [{ bit: 2, key: ' ', name: 'middle' }, { bit: 1, key: 'Escape', name: 'left' },
-    { bit: 4, key: 'd', name: 'right' }];
+  var PEDAL_LEFT = 1, PEDAL_MIDDLE = 2, PEDAL_RIGHT = 4;
+  var PEDAL_HOLD_MS = 1000;
 
   // Bitmask of the pedals held down from one input report's bytes (Uint8Array or array).
   function pedalMask(bytes) {
@@ -390,13 +396,41 @@
     return m >>> 0;
   }
 
-  // Slate key events ({key, code, repeat}) for the pedals that went down between two
-  // reports (prev -> mask); releases and pedals held down give none.
-  function pedalKeys(prevMask, mask) {
-    var down = mask & ~prevMask;
-    return PEDAL_KEYS.filter(function (p) { return down & p.bit; }).map(function (p) {
-      return { key: p.key, code: p.key === ' ' ? 'Space' : '', repeat: false, pedal: p.name };
+  function createPedalState() { return { mask: 0, down: {}, held: {} }; }
+
+  function pedalEvent(key, name) {
+    return { key: key, code: key === ' ' ? 'Space' : '', repeat: false, pedal: name };
+  }
+
+  // Slate key events for a new input report (mask at time t, ms); updates ps.
+  function pedalReport(ps, mask, t) {
+    var out = [], prev = ps.mask;
+    var down = mask & ~prev, up = prev & ~mask;
+    if (down & PEDAL_MIDDLE) out.push(pedalEvent(' ', 'middle'));
+    [PEDAL_LEFT, PEDAL_RIGHT].forEach(function (bit) {
+      if (down & bit) { ps.down[bit] = t; ps.held[bit] = false; }
+      if (up & bit) {
+        if (ps.down[bit] !== undefined && !ps.held[bit] && t - ps.down[bit] < PEDAL_HOLD_MS) {
+          out.push(pedalEvent(bit === PEDAL_LEFT ? 'ArrowLeft' : 'ArrowRight', bit === PEDAL_LEFT ? 'left' : 'right'));
+        }
+        delete ps.down[bit]; delete ps.held[bit];
+      }
     });
+    ps.mask = mask;
+    return out;
+  }
+
+  // Slate key events of side pedals held down for PEDAL_HOLD_MS by time t (called every
+  // frame and on each report): one per hold, Esc while REC, D otherwise.
+  function pedalHold(ps, t, status) {
+    var out = [];
+    [PEDAL_LEFT, PEDAL_RIGHT].forEach(function (bit) {
+      if (ps.down[bit] !== undefined && !ps.held[bit] && t - ps.down[bit] >= PEDAL_HOLD_MS) {
+        ps.held[bit] = true;
+        out.push(pedalEvent(status === 'REC' ? 'Escape' : 'd', bit === PEDAL_LEFT ? 'left held' : 'right held'));
+      }
+    });
+    return out;
   }
 
   var api = {
@@ -410,7 +444,8 @@
     CAMERA_FPS: CAMERA_FPS, K_MIN_FRAMES: K_MIN_FRAMES, K_MAX_FRAMES: K_MAX_FRAMES,
     POOR_COVERAGE_SEC: POOR_COVERAGE_SEC, estimateRefreshHz: estimateRefreshHz,
     coverageTime: coverageTime, chooseK: chooseK, describeK: describeK, syncWarning: syncWarning,
-    PEDAL_FILTERS: PEDAL_FILTERS, PEDAL_KEYS: PEDAL_KEYS, pedalMask: pedalMask, pedalKeys: pedalKeys,
+    PEDAL_FILTERS: PEDAL_FILTERS, PEDAL_HOLD_MS: PEDAL_HOLD_MS, pedalMask: pedalMask,
+    createPedalState: createPedalState, pedalReport: pedalReport, pedalHold: pedalHold,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.SlateLogic = api;

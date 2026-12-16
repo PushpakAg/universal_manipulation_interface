@@ -427,30 +427,51 @@ test('pedalMask: bitmask of the pedals held down', function () {
   assert.strictEqual(L.pedalMask([0, 1]), 256);
 });
 
-test('pedalKeys: a pedal going down is one key, release and hold none', function () {
-  assert.deepStrictEqual(L.pedalKeys(0, 2).map(function (k) { return k.key; }), [' ']);
-  assert.deepStrictEqual(L.pedalKeys(2, 2), []);                    // held
-  assert.deepStrictEqual(L.pedalKeys(2, 0), []);                    // released
-  assert.deepStrictEqual(L.pedalKeys(0, 1).map(function (k) { return k.key; }), ['Escape']);
-  assert.deepStrictEqual(L.pedalKeys(0, 4).map(function (k) { return k.key; }), ['d']);
-  assert.deepStrictEqual(L.pedalKeys(2, 6).map(function (k) { return k.pedal; }), ['right']);
-  assert.ok(L.PEDAL_FILTERS[0].vendorId === 0x05f3 && L.PEDAL_FILTERS[0].productId === 0x00ff);
+// Drive the slate with pedal reports: [mask, t] steps, holds checked at each step time.
+function pedals(state, steps) {
+  var ps = L.createPedalState(), s = state, keys = [];
+  steps.forEach(function (st) {
+    var evs = L.pedalHold(ps, st[1], s.status).concat(L.pedalReport(ps, st[0], st[1]));
+    evs.forEach(function (ev) { keys.push(ev.key); s = L.handleKey(s, ev, st[1]).state; });
+  });
+  return { state: s, keys: keys };
+}
+
+test('pedal: middle press starts and ends, release does nothing', function () {
+  var r = pedals(L.createState(2), [[2, 1000], [0, 1100], [2, 5000], [2, 5100], [0, 5200]]);
+  assert.deepStrictEqual(r.keys, [' ', ' ']);
+  assert.strictEqual(r.state.status, 'DONE'); assert.strictEqual(r.state.ts, 1000); assert.strictEqual(r.state.te, 5000);
 });
 
-test('pedal drives an episode: middle start, middle end, right discard', function () {
-  var s = L.createState(2), prev = 0, t = 1000;
-  function press(mask) {
-    L.pedalKeys(prev, mask).forEach(function (ev) { s = L.handleKey(s, ev, t).state; });
-    prev = mask; t += 700;
-  }
-  press(2); press(0);                 // middle down, up
-  assert.strictEqual(s.status, 'REC');
-  press(2); press(0);
-  assert.strictEqual(s.status, 'DONE');
-  press(4); press(0);                 // right: discard the last
-  assert.strictEqual(s.status, 'DISCARD');
-  press(2); press(0); press(1);       // start, then left: cancel
-  assert.strictEqual(s.status, 'DISCARD'); assert.strictEqual(s.episode, 2);
+test('pedal: side taps pick the task, not while REC', function () {
+  // 3 tasks, task 1 selected at the start: right, right, left -> 2, 3, 2
+  var r = pedals(L.createState(3), [[4, 100], [0, 300], [4, 500], [0, 700], [1, 900], [0, 1000]]);
+  assert.deepStrictEqual(r.keys, ['ArrowRight', 'ArrowRight', 'ArrowLeft']);
+  assert.strictEqual(r.state.selected, 2);
+  // the pedal wraps over the tasks only (3 -> 1, 1 -> 3), never to 0 (no task)
+  r = pedals(L.createState(3), [[4, 100], [0, 200], [4, 300], [0, 400], [4, 500], [0, 600]]);
+  assert.strictEqual(r.state.selected, 1);
+  r = pedals(L.createState(3), [[1, 100], [0, 200]]);
+  assert.strictEqual(r.state.selected, 3);
+  r = pedals(L.createState(3), [[4, 100], [0, 200], [2, 1000], [0, 1100], [4, 1500], [0, 1600], [2, 3000], [0, 3100]]);
+  assert.strictEqual(r.state.task, 2);                  // the task when the episode started
+  assert.strictEqual(r.state.selected, 2);              // the tap during REC changed nothing
+});
+
+test('pedal: a side pedal held 1 s cancels while REC, discards after DONE; a tap never does', function () {
+  // start, hold left 1.2 s: cancelled (Esc at the hold time)
+  var r = pedals(L.createState(1), [[2, 1000], [0, 1100], [1, 3000], [1, 4000], [0, 4200]]);
+  assert.strictEqual(r.state.status, 'DISCARD'); assert.deepStrictEqual(r.keys, [' ', 'Escape']);
+  // start, end, hold right: discarded, one discard per hold
+  r = pedals(L.createState(1), [[2, 1000], [0, 1100], [2, 3000], [0, 3100], [4, 4000], [4, 5000], [4, 6000], [0, 6100]]);
+  assert.strictEqual(r.state.status, 'DISCARD'); assert.deepStrictEqual(r.keys, [' ', ' ', 'd']);
+  // start, end, tap right: still DONE (only the task changes)
+  r = pedals(L.createState(2), [[2, 1000], [0, 1100], [2, 3000], [0, 3100], [4, 4000], [0, 4300]]);
+  assert.strictEqual(r.state.status, 'DONE'); assert.strictEqual(r.state.selected, 2);
+});
+
+test('pedal: device filter', function () {
+  assert.ok(L.PEDAL_FILTERS[0].vendorId === 0x05f3 && L.PEDAL_FILTERS[0].productId === 0x00ff);
 });
 
 console.log('\n' + nPass + ' passed, ' + nFail + ' failed');

@@ -81,7 +81,8 @@
     <button type="submit">Start</button>
     <div class="hint">Start goes full screen. Space: start / end an episode &middot; Esc: cancel &middot;
       D: discard the last &middot; 0-9 or arrows: pick the task &middot; F: full screen.
-      Foot pedal: middle = start / end, left = cancel, right = discard (P connects it later).
+      Foot pedal, no keyboard needed: middle = start / end the episode; tap left / right = previous / next
+      task; hold left or right 1 s = cancel the running episode, or discard the last one (P connects it later).
       To change station or tasks, reload the page (F5).</div>
   </form>
 </div>
@@ -98,11 +99,12 @@
   var SETUP_KEY = 'umi-qr-slate-setup';     // last station / tasks of the setup screen
 
   // ---- foot pedal (WebHID) -----------------------------------------------------
-  // A pedal going down acts as its key (SlateLogic.pedalKeys: middle Space, left Esc,
-  // right D), through the same handler as the keyboard once the slate runs. Chrome asks
+  // No keyboard needed (SlateLogic.pedalReport / pedalHold): middle = start / end; left /
+  // right tapped = previous / next task; left or right held 1 s = cancel the running episode
+  // or discard the last one. Through the same handler as the keyboard once the slate runs. Chrome asks
   // once which device to allow (Connect foot pedal / P); later visits and replugging
   // reconnect by themselves.
-  var pedal = { device: null, prev: 0,
+  var pedal = { device: null, ps: L.createPedalState(),
     text: navigator.hid ? 'no foot pedal connected' : 'foot pedal: this browser has no WebHID, use Chrome' };
   var pedalHandler = null;            // run(): applies a slate key event
   var pedalUi = null;                 // run(): refreshes the info line
@@ -116,17 +118,16 @@
   }
   function onPedalReport(e) {
     var bytes = new Uint8Array(e.data.buffer, e.data.byteOffset, e.data.byteLength);
-    var mask = L.pedalMask(bytes), keys = L.pedalKeys(pedal.prev, mask);
-    pedal.prev = mask;
     // the report's event time: same clock as performance.now() / the rAF taus
     var now = performance.now(), t = e.timeStamp > 0 && e.timeStamp <= now ? e.timeStamp : now;
+    var keys = L.pedalReport(pedal.ps, L.pedalMask(bytes), t);
     if (pedalHandler) keys.forEach(function (k) { pedalHandler(k, t); });
   }
   function openPedal(dev) {
     return (dev.opened ? Promise.resolve() : dev.open()).then(function () {
       if (!dev.__slateListening) { dev.addEventListener('inputreport', onPedalReport); dev.__slateListening = true; }
-      pedal.device = dev; pedal.prev = 0;
-      pedalText('foot pedal connected: middle = start / end, left = cancel, right = discard');
+      pedal.device = dev; pedal.ps = L.createPedalState();
+      pedalText('foot pedal connected: middle = start / end, left / right = task, hold left or right 1 s = cancel / discard');
     }).catch(function (e) {
       pedalText('foot pedal found but it cannot be opened (' + (e && e.name || e) + ')' +
         (/Linux/i.test(navigator.userAgent) ? ': on Linux it must be allowed once (tools/slate/README.md, Foot pedal)' : ''));
@@ -433,6 +434,8 @@
     }
     renderElapsed(performance.now());
     updateSepVisible(performance.now());
+    var tp = performance.now();       // a side pedal held 1 s (no-op when none is down)
+    L.pedalHold(pedal.ps, tp, state.status).forEach(function (ev) { applyKey(ev, tp); });
     frameNo++;
     sinceCode = (sinceCode + 1) % K;
     requestAnimationFrame(frame);

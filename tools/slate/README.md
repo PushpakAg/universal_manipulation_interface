@@ -41,16 +41,24 @@ setup screen (`slate.html?station=S4&tasks=pour%20water,fold%20towel`, see below
 
 ## Foot pedal
 
-A VEC Infinity USB foot pedal (PI Engineering, USB 05f3:00ff, three pedals) works instead of
-the keys, hands-free: **middle = Space** (start / end the episode), **left = Esc** (cancel a
-running episode), **right = D** (discard the last episode). Task selection stays on the keyboard.
-Chrome or Edge (WebHID); Firefox and Safari have no WebHID.
+A VEC Infinity USB foot pedal (PI Engineering, USB 05f3:00ff, three pedals) runs the slate
+hands-free, no keyboard needed:
+
+| pedal | tap | hold 1 s |
+|---|---|---|
+| middle | start / end the episode | - |
+| left | previous task (not while REC) | cancel the running episode, or discard the last one |
+| right | next task (not while REC) | same as left |
+
+A tap never discards; the pedals step over task 0 (no task). The middle pedal acts on the
+press, so the episode's start / end are the press time. Chrome or Edge (WebHID); Firefox and
+Safari have no WebHID.
 
 - On the setup screen click **Connect foot pedal** and pick the pedal in Chrome's list (once
   per computer). Later the page reconnects by itself, also when the pedal is replugged; while
   the slate runs, **P** connects it. The info line shows `foot pedal on`.
-- A pedal held down is one press; releasing does nothing. The same 0.5 s rule as the keys
-  applies, and the pedal beeps like the keys.
+- The same 0.5 s rule as the keys applies to start / end / cancel / discard, and the pedals beep
+  like the keys.
 
 Windows and macOS: nothing to set up. **Linux: allow the pedal once** (the browser may not
 open it otherwise: `cannot be opened (NotAllowedError)` / `SecurityError` on the setup screen):
