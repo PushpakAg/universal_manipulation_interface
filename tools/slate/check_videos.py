@@ -58,11 +58,16 @@ def mmss(t: float) -> str:
 def scan_one(path: str, readout_ms, coarse_sec: float):
     """
     One video's slate codes (00q_decode_slate.scan_video) and their summary; in a worker process.
+    A video that cannot be read returns its error as text (PyAV errors do not survive the trip
+    back from a worker process), so the others are still checked.
     """
-    dq = load_decoder()
-    readout, readout_source = readout_seconds(path, readout_ms)
-    scan = dq.scan_video(path, coarse_sec=coarse_sec)
-    return scan, dq.summarize_scan(scan, readout), readout, readout_source
+    try:
+        dq = load_decoder()
+        readout, readout_source = readout_seconds(path, readout_ms)
+        scan = dq.scan_video(path, coarse_sec=coarse_sec)
+        return scan, dq.summarize_scan(scan, readout), readout, readout_source
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
 
 
 @click.command()
@@ -79,7 +84,13 @@ def main(videos, readout_ms, coarse_sec, json_path, jobs):
     with concurrent.futures.ProcessPoolExecutor(max_workers=jobs, mp_context=multiprocessing.get_context('spawn')) as pool:
         futures = [pool.submit(scan_one, path, readout_ms, coarse_sec) for path in videos]
         scanned = [f.result() for f in futures]          # printed in the order given
-    for path, (scan, r, readout, readout_source) in zip(videos, scanned):
+    failed = dict()
+    for path, out in zip(videos, scanned):
+        if isinstance(out, str):
+            failed[path] = out
+            print(f"\n== {path}\n   NOT READ: {out}")
+            continue
+        scan, r, readout, readout_source = out
         name = pathlib.Path(path).name
         results[path] = r
         print(f"\n== {path}  ({scan['fps']:.3f} fps, {scan['n_frames']} frames, "
@@ -127,11 +138,13 @@ def main(videos, readout_ms, coarse_sec, json_path, jobs):
             print(f"      {pathlib.Path(p).name}: {mmss(a)} - {mmss(b)}")
     for q in problems:
         print(f"   problem: {q}")
+    for path, err in failed.items():
+        print(f"   not read: {pathlib.Path(path).name}: {err}")
 
     if json_path:
         json_path = os.path.expanduser(json_path)
         os.makedirs(os.path.dirname(os.path.abspath(json_path)), exist_ok=True)
-        json.dump({'videos': results, 'episodes': episodes, 'problems': problems},
+        json.dump({'videos': results, 'episodes': episodes, 'problems': problems, 'not_read': failed},
             open(json_path, 'w'), indent=1, default=float)
         print(f"\nwritten {json_path}")
 
