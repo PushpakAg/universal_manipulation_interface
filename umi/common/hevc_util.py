@@ -100,14 +100,17 @@ def cut_to_steps(times, frames: list, steps, rate, crf: int = 16, threads: int =
     One camera's episode video from an MCAP: times (ns) and Annex B data of its video messages (in
     order, from a keyframe), steps (ns) the episode's step times. Returns (start index in the
     messages, start re-encoded, (message index, data) of exactly one frame per step from the frame
-    nearest the first step). The frames must be evenly spaced and at the steps.
+    nearest the first step). The frames must be evenly spaced and at the steps: a constant offset of
+    up to about half a frame (a camera whose frames fall between the steps; its clock drift moves the
+    offset by a fraction of a millisecond over an episode, so a little over half a frame is allowed).
     """
     import numpy as np
     times, steps = np.asarray(times, dtype=np.int64), np.asarray(steps, dtype=np.int64)
     n, dt_ns = len(steps), 1e9 / float(rate)
     assert len(times) < 2 or np.all(np.abs(np.diff(times) - dt_ns) < 0.25 * dt_ns), "frames not evenly spaced (dropped frames?)"
     start = int(np.argmin(np.abs(times - steps[0])))
-    assert len(times) >= start + n and np.all(np.abs(times[start:start + n] - steps) < 0.5 * dt_ns), \
+    offset = times[start:start + n] - steps if len(times) >= start + n else None
+    assert offset is not None and np.all(np.abs(offset) < 0.6 * dt_ns) and np.ptp(offset) < 0.25 * dt_ns, \
         f"{len(times) - start} frames from the episode start, not one per step for {n} steps"
     out = list(cut_from(((i, frames[i]) for i in range(start + n)), start, rate, crf, threads))
     assert len(out) == n, f"{len(out)} frames after the cut, {n} steps"
