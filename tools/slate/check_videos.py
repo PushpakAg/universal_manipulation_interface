@@ -77,6 +77,10 @@ def scan_one(path: str, readout_ms, coarse_sec: float):
 @click.option('--json', 'json_path', default=None, help='Write the per video results to this json')
 @click.option('-j', '--jobs', type=int, default=None, help='Videos scanned in parallel, default all cores')
 def main(videos, readout_ms, coarse_sec, json_path, jobs):
+    # absolute paths first: loading the decoder (00q_decode_slate.py) changes into the repository folder
+    videos = [os.path.abspath(os.path.expanduser(v)) for v in videos]
+    if json_path:
+        json_path = os.path.abspath(os.path.expanduser(json_path))
     dq = load_decoder()
     results = dict()
     jobs = max(1, min(jobs or multiprocessing.cpu_count(), len(videos)))
