@@ -7,14 +7,17 @@ slate session SID) and the episodes with their times in every video.
 
 python tools/slate/check_videos.py head/GX010123.MP4 left/GX010456.MP4 right/GX010789.MP4
 python tools/slate/check_videos.py *.MP4 --readout_ms 8.0 --json slate_check.json
+python tools/slate/check_videos.py head/*.MP4 -j 16       # videos scanned in parallel (default: all cores)
 
 --readout_ms: rolling shutter readout (GoPro SensorReadoutTime); default read
 with ExifTool when available, else 0 (sub-ms offsets then carry readout * QR row).
 """
 import sys
 import os
+import concurrent.futures
 import importlib.util
 import json
+import multiprocessing
 import pathlib
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -52,19 +55,32 @@ def mmss(t: float) -> str:
     return f"{int(t // 60):02d}:{t % 60:06.3f}"
 
 
+def scan_one(path: str, readout_ms, coarse_sec: float):
+    """
+    One video's slate codes (00q_decode_slate.scan_video) and their summary; in a worker process.
+    """
+    dq = load_decoder()
+    readout, readout_source = readout_seconds(path, readout_ms)
+    scan = dq.scan_video(path, coarse_sec=coarse_sec)
+    return scan, dq.summarize_scan(scan, readout), readout, readout_source
+
+
 @click.command()
 @click.argument('videos', nargs=-1, required=True)
 @click.option('--readout_ms', type=float, default=None, help='Rolling shutter readout (ms), default from metadata or 0')
 @click.option('--coarse_sec', type=float, default=0.5, help='Coarse pass: one frame scanned every this many s')
 @click.option('--json', 'json_path', default=None, help='Write the per video results to this json')
-def main(videos, readout_ms, coarse_sec, json_path):
+@click.option('-j', '--jobs', type=int, default=None, help='Videos scanned in parallel, default all cores')
+def main(videos, readout_ms, coarse_sec, json_path, jobs):
     dq = load_decoder()
     results = dict()
-    for path in videos:
+    jobs = max(1, min(jobs or multiprocessing.cpu_count(), len(videos)))
+    print(f"scanning {len(videos)} videos, {jobs} at a time", flush=True)
+    with concurrent.futures.ProcessPoolExecutor(max_workers=jobs, mp_context=multiprocessing.get_context('spawn')) as pool:
+        futures = [pool.submit(scan_one, path, readout_ms, coarse_sec) for path in videos]
+        scanned = [f.result() for f in futures]          # printed in the order given
+    for path, (scan, r, readout, readout_source) in zip(videos, scanned):
         name = pathlib.Path(path).name
-        readout, readout_source = readout_seconds(path, readout_ms)
-        scan = dq.scan_video(path, coarse_sec=coarse_sec)
-        r = dq.summarize_scan(scan, readout)
         results[path] = r
         print(f"\n== {path}  ({scan['fps']:.3f} fps, {scan['n_frames']} frames, "
               f"{scan['n_frames'] / scan['fps']:.1f} s, scanned {scan['n_scanned']} frames in {scan['seconds']:.0f} s, "
